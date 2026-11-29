@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+release/
 .python/
 .venv/
 cache/*
@@ -13,6 +14,18 @@ htmlcov/
 *.log
 .rdownloader_state.cfg
 .rdownloader_done.cfg
+_backup_*/
+*.bak
+*-cookies.txt
+queue.json
+limits.json
+selection.json
+sbom.json
+docs/_diag_*.txt
+docs/_verify_*.txt
+_verify_*.txt
+tools/diag_*.py
+tools/verify_*.py
 .idea/
 .vscode/
 .DS_Store

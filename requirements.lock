@@ -1,0 +1,17 @@
+# Exact runtime pins from the project's .python environment (Python 3.13.17).
+# Generated without hashes: pip-compile/pip-tools is not installed and the
+# package cache does not contain the distributions. Regenerate with hashes:
+#   pip-compile --generate-hashes requirements.txt -o requirements.lock
+bottle==0.13.4
+certifi==2026.10.23
+cffi==2.1.1
+charset-normalizer==3.5.2
+clr_loader==0.3.1
+idna==3.20
+proxy_tools==0.1.0
+pycparser==3.12
+pythonnet==3.2.1
+pywebview==6.2.1
+requests==2.34.2
+typing_extensions==4.16.0
+urllib3==2.8.0

@@ -21,9 +21,12 @@ from rdownloader.util import (
     display_path_for,
     extract_listing,
     extract_links,
+    fs_path,
     human_bytes,
     local_path_for,
     parse_listing_date,
+    parse_rate,
+    parse_size,
     path_in,
     sanitize_filename,
 )
@@ -49,6 +52,28 @@ class SanitizeTests(unittest.TestCase):
     def test_empty_falls_back(self) -> None:
         self.assertEqual(sanitize_filename("..."), "download")
 
+    def test_windows_reserved_names_are_prefixed(self) -> None:
+        for name in ("CON", "con.txt", "PRN", "AUX.tar.gz", "NUL", "COM1", "lpt9.7z"):
+            self.assertTrue(sanitize_filename(name).startswith("_"), name)
+        self.assertEqual(sanitize_filename("CONSOLE.7z"), "CONSOLE.7z")
+        self.assertEqual(sanitize_filename("COM10.7z"), "COM10.7z")
+
+
+class FsPathTests(unittest.TestCase):
+    def test_short_path_is_unchanged(self) -> None:
+        path = Path("C:/short/file.bin")
+        self.assertEqual(fs_path(path), path)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths only")
+    def test_long_path_gets_an_extended_prefix(self) -> None:
+        path = Path("C:/") / ("a" * 250) / "file.bin"
+        self.assertTrue(str(fs_path(path)).startswith("\\\\?\\"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths only")
+    def test_unc_path_is_converted(self) -> None:
+        path = Path("//server/share/" + "a" * 250 + "/file.bin")
+        self.assertTrue(str(fs_path(path)).startswith("\\\\?\\UNC\\"))
+
 
 class CleanUrlTests(unittest.TestCase):
     def test_extracts_first_url(self) -> None:
@@ -57,6 +82,24 @@ class CleanUrlTests(unittest.TestCase):
 
     def test_plain_text_passthrough(self) -> None:
         self.assertEqual(clean_url("  https://example.com/x  "), "https://example.com/x")
+
+
+class ParseRateTests(unittest.TestCase):
+    def test_plain_number(self) -> None:
+        self.assertEqual(parse_rate("500"), 500.0)
+
+    def test_binary_prefixes(self) -> None:
+        self.assertEqual(parse_rate("500K"), 500 * 1024)
+        self.assertEqual(parse_rate("2M"), 2 * 1024 ** 2)
+        self.assertEqual(parse_rate("1.5MB/s"), 1.5 * 1024 ** 2)
+
+    def test_spaces_and_case(self) -> None:
+        self.assertEqual(parse_rate(" 2 kib/s "), 2048.0)
+
+    def test_invalid_input(self) -> None:
+        for text in ("", "fast", "-1", "2X"):
+            with self.assertRaises(ValueError):
+                parse_rate(text)
 
 
 class ExtractLinksTests(unittest.TestCase):
@@ -133,7 +176,13 @@ class PathMappingTests(unittest.TestCase):
 
     def test_server_root_keeps_subfolders(self) -> None:
         self.assertEqual(local_path_for("http://host/Disc 1/Game.7z", "http://host/"),
-                         Path("downloads", "Disc 1", "Game.7z"))
+                         Path("Disc 1", "Game.7z"))
+
+    def test_retroroms_root_scan_strips_downloads(self) -> None:
+        self.assertEqual(
+            local_path_for("https://bda.retroroms.info/downloads/1_changed.txt",
+                           "https://bda.retroroms.info/"),
+            Path("1_changed.txt"))
 
 
 class ExtractListingTests(unittest.TestCase):
@@ -161,7 +210,19 @@ class ExtractListingTests(unittest.TestCase):
     def test_file_dates_are_parsed(self) -> None:
         entries = extract_listing(self.PAGE, "https://source.invalid/Arcade/FBNeo")
         self.assertEqual(entries[1].date, date(2026, 11, 14))
+        self.assertIsNone(entries[1].size)  # the live DATs rows only show a date
         self.assertIsNone(entries[0].date)  # folders have no date
+
+    def test_div_row_size_is_parsed_when_present(self) -> None:
+        html = (
+            '<div class="row"><a href="/DATs/Game.dat">Game</a>'
+            '<span class="file-meta">2026-11-02 12.3 MiB</span></div>'
+            '<div class="row"><a href="/DATs/Other.dat">Other</a>'
+            '<span class="file-meta">2026-11-02 1,234,567 bytes</span></div>'
+        )
+        entries = extract_listing(html, "https://lolroms.com/DATs")
+        self.assertEqual(entries[0].size, int(12.3 * 1024 * 1024))
+        self.assertEqual(entries[1].size, 1_234_567)
 
     def test_parse_listing_date(self) -> None:
         self.assertEqual(parse_listing_date("2026-11-14"), date(2026, 11, 14))
@@ -190,6 +251,59 @@ class ExtractListingTests(unittest.TestCase):
         self.assertEqual(folder.kind, "dir")
 
 
+class H5aiListingTests(unittest.TestCase):
+    PAGE = """<html><body><h1>Index of /downloads/FBneo/ROMs_Nightly/32x/</h1>
+      <table id="list"><thead><tr>
+        <th><a href="?C=N&amp;O=A">File Name</a></th>
+        <th><a href="?C=S&amp;O=A">File Size</a></th>
+        <th><a href="?C=M&amp;O=A">Date</a></th>
+      </tr></thead><tbody>
+      <tr><td class="link"><a href="https://mamedk.retroroms.info/"
+          title="mame.dk">mame.dk/</a></td><td class="size">-</td>
+          <td class="date">2026-Jul-30 12:00</td></tr>
+      <tr><td class="link"><a href="../">Parent directory/</a></td>
+          <td class="size">-</td><td class="date">-</td></tr>
+      <tr><td class="link"><a href="../../">Parent directory/</a></td>
+          <td class="size">-</td><td class="date">-</td></tr>
+      <tr><td class="link">aburner.zip</td><td class="size">1.0 MiB</td>
+          <td class="date">2026-Nov-18 19:44</td></tr>
+      <tr><td class="link">clayfgt2.zip</td><td class="size">353.6 KiB</td>
+          <td class="date">2026-Nov-18 19:44</td></tr>
+      </tbody></table></body></html>"""
+
+    def test_files_folders_sizes_and_dates(self) -> None:
+        entries = extract_listing(self.PAGE,
+                                  "https://bda.retroroms.info/downloads/FBneo/ROMs_Nightly/32x/")
+        by_name = {entry.name: entry for entry in entries}
+        self.assertEqual(set(by_name), {"mame.dk", "aburner.zip", "clayfgt2.zip"})
+        self.assertEqual(by_name["aburner.zip"].kind, "file")
+        self.assertEqual(by_name["aburner.zip"].size, 1024 * 1024)
+        self.assertEqual(by_name["clayfgt2.zip"].size,
+                         int(353.6 * 1024))
+        self.assertEqual(by_name["aburner.zip"].date, date(2026, 11, 18))
+        self.assertEqual(by_name["aburner.zip"].url,
+                         "https://bda.retroroms.info/downloads/FBneo/"
+                         "ROMs_Nightly/32x/aburner.zip")
+
+    def test_folder_kind_and_parent_rows_are_skipped(self) -> None:
+        html = ('<table id="list"><tbody>'
+                '<tr><td class="link"><a href="32x/">32x/</a></td>'
+                '<td class="size">-</td><td class="date">2026-Nov-19 10:50</td></tr>'
+                '</tbody></table>')
+        entries = extract_listing(html, "https://bda.retroroms.info/downloads/FBneo/")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].kind, "dir")
+        self.assertEqual(entries[0].name, "32x")
+
+    def test_parse_size_and_h5ai_date(self) -> None:
+        self.assertEqual(parse_size("1.0 MiB"), 1024 * 1024)
+        self.assertEqual(parse_size("1019 B"), 1019)
+        self.assertEqual(parse_size("1,234,567 bytes"), 1_234_567)
+        self.assertIsNone(parse_size("-"))
+        self.assertEqual(parse_listing_date("2026-Nov-18 19:44"),
+                         date(2026, 11, 18))
+
+
 class LocalIndexTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = TemporaryDirectory()
@@ -212,12 +326,25 @@ class LocalIndexTests(unittest.TestCase):
     def test_compare_stat_statuses(self) -> None:
         index = LocalFileIndex()
         info = index.stat(self.path)
-        self.assertEqual(compare_stat(None, None, None)[0], "New")
-        self.assertEqual(compare_stat(date(2026, 1, 1), None, info)[0], "Current")
-        self.assertEqual(compare_stat(date(2026, 1, 1), 99, info)[0], "Size differs")
-
         old = LocalStat(3, datetime(2020, 1, 1, 12).timestamp())
-        self.assertEqual(compare_stat(date(2026, 1, 1), None, old)[0], "Update")
+
+        self.assertEqual(compare_stat(None, None, None)[0], "New")
+        self.assertEqual(compare_stat(date(2026, 1, 1), 3, info)[0], "Current")
+        self.assertEqual(compare_stat(date(2026, 1, 1), 3, old)[0], "Current")
+        self.assertEqual(compare_stat(date(2026, 1, 1), 3, old,
+                                      trust_dates=True)[0], "Update")
+        self.assertEqual(compare_stat(date(2026, 1, 1), 99, info)[0], "Update")
+        self.assertEqual(compare_stat(date(2026, 1, 1), None, old)[0], "Current")
+        self.assertEqual(compare_stat(date(2026, 1, 1), None, old,
+                                      trust_dates=True)[0], "Update")
+        self.assertEqual(compare_stat(date(2020, 1, 1), None, old)[0], "Current")
+        self.assertEqual(compare_stat(date(2019, 1, 1), None, old)[0], "Current")
+
+    def test_case_insensitive_local_name(self) -> None:
+        if os.name != "nt":
+            self.skipTest("case-insensitive lookup is Windows-only")
+        index = LocalFileIndex()
+        self.assertIsNotNone(index.stat(self.root / "game.7z"))
 
 
 class CompareDatesTests(unittest.TestCase):
@@ -234,11 +361,13 @@ class CompareDatesTests(unittest.TestCase):
     def test_missing_file_is_new(self) -> None:
         self.assertEqual(compare_dates(date(2026, 11, 14), self.path), ("New", None))
 
-    def test_older_local_is_update(self) -> None:
+    def test_unknown_size_ignores_newer_date(self) -> None:
         self._touch(2020, 1, 1)
         status, local = compare_dates(date(2026, 11, 14), self.path)
-        self.assertEqual(status, "Update")
+        self.assertEqual(status, "Current")
         self.assertEqual(local, date(2020, 1, 1))
+        self.assertEqual(compare_dates(date(2026, 11, 14), self.path,
+                                       trust_dates=True)[0], "Update")
 
     def test_newer_local_is_current(self) -> None:
         self._touch(2030, 1, 1)
@@ -248,15 +377,21 @@ class CompareDatesTests(unittest.TestCase):
         self._touch(2020, 1, 1)
         self.assertEqual(compare_dates(None, self.path)[0], "Current")
 
-    def test_size_difference_is_reported(self) -> None:
+    def test_different_size_is_update(self) -> None:
         self._touch(2020, 1, 1)
-        self.assertEqual(compare_file(None, 999, self.path)[0], "Size differs")
+        self.assertEqual(compare_file(None, 999, self.path)[0], "Update")
         self.assertEqual(compare_file(None, self.path.stat().st_size, self.path)[0],
                          "Current")
 
-    def test_newer_remote_date_wins_over_size(self) -> None:
+    def test_size_wins_over_newer_remote_date(self) -> None:
         self._touch(2020, 1, 1)
-        self.assertEqual(compare_file(date(2026, 11, 14), 999, self.path)[0], "Update")
+        size = self.path.stat().st_size
+        self.assertEqual(compare_file(date(2026, 11, 14), size, self.path)[0],
+                         "Current")
+        self.assertEqual(compare_file(date(2026, 11, 14), size, self.path,
+                                      trust_dates=True)[0], "Update")
+        self.assertEqual(compare_file(date(2026, 11, 14), 999, self.path)[0],
+                         "Update")
 
     def test_path_in_mirrors_tree(self) -> None:
         self.assertEqual(
@@ -266,9 +401,9 @@ class CompareDatesTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_version_is_1_0_0(self) -> None:
+    def test_version_is_1_2_0(self) -> None:
         import rdownloader
-        self.assertEqual(rdownloader.__version__, "1.0.0")
+        self.assertEqual(rdownloader.__version__, "1.1.0")
 
 
 class OptionsTests(unittest.TestCase):

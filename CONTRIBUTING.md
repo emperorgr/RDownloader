@@ -28,6 +28,35 @@ The GUI tests use Tkinter and are skipped automatically when Tk is unavailable.
 Tests must pass on Windows with Python 3.13; CI runs the same command on
 `windows-latest`.
 
+## Dependency locks, SBOM and audit
+
+`requirements.lock` and `requirements-dev.lock` pin the versions installed in the
+project `.python` environment. They currently have no hashes because `pip-tools` is
+not part of that toolchain and the packages are not cached for offline hashing.
+Regenerate them with hashes after installing `pip-tools`:
+
+```powershell
+.\.python\python.exe -m pip install pip-tools
+.\.python\python.exe -m piptools compile --generate-hashes requirements.txt -o requirements.lock
+.\.python\python.exe -m piptools compile --generate-hashes requirements-dev.txt -o requirements-dev.lock
+```
+
+`ruff` and `mypy` are installed from `requirements-dev.txt`; they are absent from the
+lock because they were not present in the reference environment when it was generated.
+
+Write a minimal CycloneDX SBOM from the installed package metadata:
+
+```powershell
+.\.python\python.exe tools\make_sbom.py -o sbom.json
+```
+
+Run the dependency audit locally (CI also runs it as a non-blocking job):
+
+```powershell
+.\.python\python.exe -m pip install pip-audit
+.\.python\python.exe -m pip_audit -r requirements.lock
+```
+
 ## Building the executable
 
 ```powershell

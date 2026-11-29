@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rdownloader"
-version = "1.0.0"
+version = "1.1.0"
 description = "Recursive, resumable downloader for the source site with a Tkinter GUI"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ classifiers = [
   "Topic :: Internet :: WWW/HTTP",
   "Topic :: Utilities",
 ]
-dependencies = ["requests>=2.31"]
+dependencies = ["requests>=2.31", "pywebview>=6.2"]
 
 [project.optional-dependencies]
 dev = ["pyinstaller>=6.10"]
@@ -34,3 +34,17 @@ rdownloader = "rdownloader.cli:main"
 
 [tool.setuptools]
 packages = ["rdownloader"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["build", "dist", "release", "cache", ".python"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_configs = true
+exclude = '^(build|dist|release|cache|\.python)/'

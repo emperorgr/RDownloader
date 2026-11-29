@@ -1,0 +1,14 @@
+# Exact development pins from the project's .python environment
+# (Python 3.13.17). Includes the runtime lock.
+# ruff and mypy are not listed because they were not installed in the reference
+# environment when this file was generated; install them from requirements-dev.txt.
+# Regenerate with hashes:
+#   pip-compile --generate-hashes requirements-dev.txt -o requirements-dev.lock
+-r requirements.lock
+altgraph==0.17.5
+packaging==26.3
+pefile==2024.8.26
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pywin32-ctypes==0.2.3
+setuptools==84.2.1

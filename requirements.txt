@@ -1,1 +1,2 @@
 requests>=2.31
+pywebview>=6.2

@@ -11,19 +11,23 @@ import unittest
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from rdownloader.gui import (
     CHECKED,
+    CHECKING,
     EV_COMPARE,
     EV_COMPLETE,
     EV_DONE,
     EV_RESUME,
     EV_STOPPED,
     PARTIAL,
+    PENDING_TEXT,
     UNCHECKED,
     App,
     DisplayFile,
 )
+from rdownloader.selection import ACTION_NEW, SelectionStore
 from rdownloader.state import STATE_FILE, GuiSettings
 
 try:
@@ -43,6 +47,15 @@ class FolderTreeTests(unittest.TestCase):
         self.root.withdraw()
         self.app = App(self.root)
         self.app.settings = GuiSettings(Path(self.tmp.name) / STATE_FILE)
+        self.app.queue_path = Path(self.tmp.name) / "queue.json"
+        self.app.cache_dir = Path(self.tmp.name) / "cache"
+        self.app.log_path = Path(self.tmp.name) / "rdownloader.log"
+        self.app.selection_store = SelectionStore(Path(self.tmp.name) / "selection.json")
+        # Dialogs would block a headless test run; record them instead.
+        for name in ("showinfo", "showwarning", "showerror", "askyesno"):
+            patcher = mock.patch(f"tkinter.messagebox.{name}", return_value=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.app.base_path = "/Arcade/FBNeo"
         base = "https://source.invalid/Arcade/FBNeo"
         self.base = base
@@ -59,16 +72,62 @@ class FolderTreeTests(unittest.TestCase):
             DisplayFile(self.aburner, "Pending", date(2026, 11, 14), None, "New"),
             DisplayFile(self.bracers, "Pending", date(2026, 11, 14), None, "New"),
             DisplayFile(self.deep, "Pending", date(2026, 11, 10), date(2026, 11, 10),
-                        "Current"),
+                        "Current", local_note="same path"),
             DisplayFile(self.root_file, "Pending", date(2026, 11, 12), date(2026, 11, 1),
-                        "Update"),
+                        "Update", local_note="other folder: 32x"),
             DisplayFile(self.old, "Skipped (done)", date(2026, 11, 14), date(2026, 11, 14),
-                        "New"),
+                        "New", local_note="same path"),
         ])
         self.root.update_idletasks()
 
     def tearDown(self) -> None:
         self.root.destroy()
+
+    def test_bulk_insert_handles_special_characters_and_tags(self) -> None:
+        url = self.base + "/32x/a{b}$[c] d.7z"
+        self.app.files = [url]
+        self.app.selected = {url}
+        self.app._show_files([
+            DisplayFile(url, "Pending", None, None, "New", tags="USA \u00b7 En"),
+        ])
+        self.root.update_idletasks()
+
+        self.assertTrue(self.app.tree.exists(url))
+        self.assertEqual(self.app.tree.item(url, "text"), "a{b}$[c] d.7z")
+        self.assertEqual(self.app.tree.set(url, "tags"), "USA \u00b7 En")
+        self.assertEqual(self.app.tree.parent(url), "folder:32x")
+
+    def test_scan_results_are_unselected_by_default(self) -> None:
+        self.app.selected = set()
+        self.app._show_files([
+            DisplayFile(self.aburner, "Pending", date(2026, 11, 14), None, "New"),
+            DisplayFile(self.bracers, "Pending", date(2026, 11, 14), None, "New"),
+        ])
+        self.root.update_idletasks()
+
+        self.assertEqual(self.app.selected, set())
+        self.assertEqual(self.app.tree.set(self.aburner, "sel"), UNCHECKED)
+        self.assertIn("Not selected", self.app.tree.set(self.aburner, "status"))
+        self.assertIn("Selected: 0", self.app.stats_label["text"])
+
+        self.app._select_all()
+        self.assertEqual(self.app.selected, {self.aburner, self.bracers})
+        self.assertEqual(self.app.tree.set(self.aburner, "sel"), CHECKED)
+
+    def test_cancel_and_retry_failed_state(self) -> None:
+        self.app._download_running = True
+        self.app._cancel_file(self.aburner)
+        self.assertIn(self.aburner, self.app.cancelled)
+        self.app._download_running = False
+
+        self.app._mark_failed(self.bracers, "bracers.7z", "boom")
+        self.assertIn(self.bracers, self.app.failed_urls)
+        self.assertEqual(self.app.failures[self.bracers], "boom")
+
+        self.app._finish_run("done")
+        self.assertEqual(str(self.app.retry_btn["state"]), "normal")
+        self.assertEqual(str(self.app.failures_btn["state"]), "normal")
+        self.assertIn("1", self.app.failures_btn["text"])
 
     def test_folders_are_grouped_and_collapsed(self) -> None:
         self.assertEqual(set(self.app._folders), {"folder:32x", "folder:32x/Sub"})
@@ -173,7 +232,7 @@ class FolderTreeTests(unittest.TestCase):
         menu.destroy()
 
     def test_context_menu_disables_download_while_running(self) -> None:
-        self.app.start_btn.configure(state="disabled")
+        self.app._download_running = True
         menu = self.app._build_tree_menu("")
         index = self._menu_entry(menu, "Download Selected")
         self.assertEqual(menu.entrycget(index, "state"), "disabled")
@@ -183,19 +242,22 @@ class FolderTreeTests(unittest.TestCase):
         folder_menu = self.app._build_tree_menu("folder:32x")
         self.assertEqual(self._menu_labels(folder_menu), [
             "Expand folder", "Select folder contents", "Deselect folder contents",
-            "Compare with local folder\u2026", "Check RSS for new files here",
+            "Compare this folder with local folder\u2026", "Check RSS for new files here",
             "Select All", "Deselect All", "Select new + updates",
             "Expand All", "Collapse All", "Download Selected",
-            "Download new + updates", "Resume stopped download",
+            "Download All (new + updates)", "Resume stopped download",
+            "Retry failed downloads",
         ])
         folder_menu.destroy()
 
         empty_menu = self.app._build_tree_menu("")
         self.assertEqual(self._menu_labels(empty_menu), [
-            "Compare all with local folder\u2026", "Check RSS for whole site",
+            "Compare all with local folder\u2026", "Update local index",
+            "Check RSS for whole site",
             "Select All", "Deselect All", "Select new + updates",
             "Expand All", "Collapse All", "Download Selected",
-            "Download new + updates", "Resume stopped download",
+            "Download All (new + updates)", "Resume stopped download",
+            "Retry failed downloads",
         ])
         empty_menu.destroy()
 
@@ -272,14 +334,26 @@ class FolderTreeTests(unittest.TestCase):
         self.assertEqual(options.get("background"), "")
         self.assertEqual(options.get("font"), "")
 
-    def test_header_has_help_menu(self) -> None:
-        self.assertTrue(self.app.help_btn.winfo_exists())
+    def test_header_has_single_more_menu(self) -> None:
+        self.assertTrue(self.app.more_btn.winfo_exists())
+        self.assertIsNot(self.app.settings_btn, self.app.more_btn)
+        self.assertEqual(str(self.app.settings_btn["text"]), "\u2699 Settings")
+        self.assertFalse(hasattr(self.app, "view_btn"))
+        self.assertFalse(hasattr(self.app, "help_btn"))
         self.assertFalse(hasattr(self.app, "about_btn"))
-        self.assertEqual(self._menu_labels(self.app._help_menu), [
-            "Shortcuts\u2026", "About RDownloader", "Open output folder",
-            "Open cache folder", "Clear scan cache", "Clear RSS cache",
-            "Check RSS for new files\u2026", "Quit",
+        self.assertEqual(self._menu_labels(self.app._more_menu), [
+            "Settings\u2026", "Follow system theme",
+            "Verify folder against checksums\u2026", "Open cache folder",
+            "Clear scan cache", "Clear RSS cache", "Index local folder now",
+            "Export compare report\u2026",
+            "Reset daily download allowance", "Refresh server allowance",
+            "Open log file", "Open state folder", "Check for updates\u2026",
+            "Shortcuts\u2026", "About RDownloader",
         ])
+        menu = self.app._more_menu
+        separators = sum(1 for index in range(menu.index("end") + 1)
+                         if menu.type(index) == "separator")
+        self.assertEqual(separators, 3)
 
     def test_checkbox_glyphs_and_folder_tick(self) -> None:
         self.assertEqual(self.app.tree.set(self.aburner, "sel"), CHECKED)
@@ -300,12 +374,16 @@ class FolderTreeTests(unittest.TestCase):
     def test_dates_and_update_columns(self) -> None:
         self.assertEqual(self.app.tree.set(self.aburner, "modified"), "2026-11-14")
         self.assertEqual(self.app.tree.set(self.aburner, "local"), "")
-        self.assertEqual(self.app.tree.set(self.deep, "local"), "2026-11-10")
+        self.assertEqual(self.app.tree.set(self.deep, "local"), "same path")
+        self.assertEqual(self.app.tree.set(self.root_file, "local"),
+                         "other folder: 32x")
         self.assertEqual(self.app.tree.set(self.aburner, "update"), "New")
         self.assertEqual(self.app.tree.set(self.deep, "update"), "Current")
         self.assertEqual(self.app.tree.set("folder:32x", "modified"), "2026-11-14")
         self.assertEqual(self.app.tree.set("folder:32x", "update"), "3 new")
         self.assertEqual(self.app.tree.set("folder:32x/Sub", "update"), "Current")
+        self.assertEqual(self.app.tree.set("folder:32x", "local"), "2/4")
+        self.assertEqual(self.app.tree.set("folder:32x/Sub", "local"), "1/1")
 
     def test_remote_difference_stats(self) -> None:
         self.assertEqual(self.app.remote_stats,
@@ -314,6 +392,90 @@ class FolderTreeTests(unittest.TestCase):
         self.assertIn("New: 3", self.app.stats_label["text"])
         self.assertIn("Updates: 1", self.app.stats_label["text"])
         self.assertIn("Current: 1", self.app.stats_label["text"])
+
+    def test_local_size_is_shown_for_file_rows(self) -> None:
+        url = self.base + "/32x/sized.7z"
+        self.app._show_files([
+            DisplayFile(url, "Pending", None, None, "Update", remote_size=20,
+                        local_size=1234, local_note="same path"),
+        ])
+        self.assertEqual(self.app.tree.set(url, "local_size"), "1.21 KB")
+        self.assertEqual(self.app.tree.set(url, "local"), "same path")
+
+    def test_tags_column_hides_without_tags_and_restores(self) -> None:
+        self.assertNotIn("tags", str(self.app.tree.cget("displaycolumns")))
+        url = self.base + "/32x/tagged.7z"
+        self.app._show_files([
+            DisplayFile(url, "Pending", None, None, "New", tags="USA \u00b7 En"),
+        ])
+        self.assertIn("tags", str(self.app.tree.cget("displaycolumns")))
+        self.assertEqual(self.app.tree.set(url, "tags"), "USA \u00b7 En")
+
+    def _pending_rows(self) -> tuple[str, str, str]:
+        pending_a = self.base + "/32x/pending_a.7z"
+        pending_b = self.base + "/32x/pending_b.7z"
+        finished = self.base + "/root_done.7z"
+        self.app.files = [pending_a, pending_b, finished]
+        self.app.selected = set()
+        self.app._show_files([
+            DisplayFile(pending_a, "Pending", date(2026, 11, 14), None, CHECKING),
+            DisplayFile(pending_b, "Pending", date(2026, 11, 14), None, CHECKING),
+            DisplayFile(finished, "Pending", date(2026, 11, 14), None, "New"),
+        ])
+        self.root.update_idletasks()
+        return pending_a, pending_b, finished
+
+    def test_pending_folder_shows_no_partial_counts(self) -> None:
+        pending_a, pending_b, finished = self._pending_rows()
+        self.assertEqual(self.app.tree.set("folder:32x", "update"), PENDING_TEXT)
+        self.assertEqual(self.app.tree.set(pending_a, "update"), PENDING_TEXT)
+        self.assertEqual(self.app.tree.set(pending_b, "update"), PENDING_TEXT)
+        self.assertEqual(self.app.tree.set(finished, "update"), "New")
+        self.assertIn("New: \u2014", self.app.stats_label["text"])
+        self.assertIn("Updates: \u2014", self.app.stats_label["text"])
+        # Only finished folders contribute to the action buttons.
+        self.assertEqual(self.app._action_urls(ACTION_NEW), [finished])
+        self.assertNotIn("Download New (2)", self.app.dl_new_btn["text"])
+
+    def test_only_changes_keeps_pending_folder_and_hides_children(self) -> None:
+        pending_a, pending_b, finished = self._pending_rows()
+        self.app.only_changes.set(True)
+        self.app._apply_change_filter()
+        self.assertTrue(self.app.tree.exists("folder:32x"))
+        self.assertNotIn(pending_a, self.app.tree.get_children("folder:32x"))
+        self.assertNotIn(pending_b, self.app.tree.get_children("folder:32x"))
+        self.assertTrue(self.app.tree.exists(finished))
+        self.app.only_changes.set(False)
+        self.app._apply_change_filter()
+
+    def test_folder_finishes_and_shows_all_statuses_at_once(self) -> None:
+        pending_a, pending_b, finished = self._pending_rows()
+        self.app._apply_size_results([
+            (pending_a, "New", None, None, 10, "a.7z", None, False, True,
+             "same path"),
+            (pending_b, "Update", None, None, 20, "b.7z", None, False, True,
+             "other folder: 32x"),
+        ])
+        self.assertEqual(self.app.tree.set("folder:32x", "update"), "1 new, 1 upd")
+        self.assertEqual(self.app.tree.set(pending_a, "update"), "New")
+        self.assertEqual(self.app.tree.set(pending_b, "update"), "Update")
+        self.assertEqual(self.app.tree.set("folder:32x", "local"), "2/2")
+        self.assertIn("New: 2", self.app.stats_label["text"])
+        self.assertIn("Updates: 1", self.app.stats_label["text"])
+
+    def test_selection_restore_waits_for_finished_folders(self) -> None:
+        pending_a, pending_b, finished = self._pending_rows()
+        self.app._restore_pending = [pending_a, finished]
+        self.app._apply_restored_selection()
+        self.assertIn(finished, self.app.selected)
+        self.assertNotIn(pending_a, self.app.selected)
+        self.assertEqual(self.app._restore_pending, [pending_a])
+        self.app._apply_size_results([
+            (pending_a, "New", None, None, 10, "a.7z", None, False, True, ""),
+            (pending_b, "New", None, None, 10, "b.7z", None, False, True, ""),
+        ])
+        self.assertIn(pending_a, self.app.selected)
+        self.assertIsNone(self.app._restore_pending)
 
     def test_select_new_and_updates(self) -> None:
         self.app._deselect_all()
@@ -379,6 +541,11 @@ class FolderTreeTests(unittest.TestCase):
 
         self.app.start_updates()
 
+        # Download Updates covers only Update rows (aburner is marked Update here).
+        self.assertEqual(set(captured["urls"]), {self.aburner})
+        captured.clear()
+        self.app.start_all()
+
         self.assertEqual(set(captured["urls"]), {self.aburner, self.bracers})
         self.assertIn(self.aburner, captured["overwrite"])
         self.assertEqual(captured["targets"][self.aburner], local)
@@ -392,8 +559,9 @@ class FolderTreeTests(unittest.TestCase):
             def __init__(self, opts) -> None:  # noqa: ANN001
                 self.opts = opts
 
-            def download_file(self, url, stop_check=None, overwrite=False,  # noqa: ANN001
-                              target_override=None):
+            def download_file(self, url, stop_check=None,  # noqa: ANN001
+                              overwrite=False, target_override=None,
+                              known_size=None):
                 return DownloadResult(fake_path, "downloaded")
 
         opts = self.app._opts()
@@ -478,6 +646,24 @@ class FolderTreeTests(unittest.TestCase):
         self.assertIn("folder:32x/Sub", self.app.tree.get_children("folder:32x"))
         self.assertIn(self.deep, self.app.tree.get_children("folder:32x/Sub"))
 
+    def test_same_size_newer_date_is_not_a_change(self) -> None:
+        self.app.selected = set()
+        self.app._show_files([
+            DisplayFile(self.root_file, "Pending", date(2026, 11, 14),
+                        date(2020, 1, 1), "Current", remote_size=10,
+                        local_size=10),
+        ])
+        self.app._select_changed()
+        self.assertNotIn(self.root_file, self.app.selected)
+
+        self.app.only_changes.set(True)
+        self.app._apply_change_filter()
+        self.assertNotIn(self.root_file, self.app.tree.get_children())
+
+        self.app.only_changes.set(False)
+        self.app._apply_change_filter()
+        self.assertIn(self.root_file, self.app.tree.get_children())
+
     def test_resume_download_uses_saved_state(self) -> None:
         captured: dict[str, object] = {}
 
@@ -496,24 +682,33 @@ class FolderTreeTests(unittest.TestCase):
         self.assertEqual(captured["overwrite"], {self.bracers})
 
     def test_file_column_width_is_persistent(self) -> None:
-        self.assertFalse(bool(self.app.tree.column("#0", "stretch")))
+        self.assertTrue(bool(self.app.tree.column("#0", "stretch")))
+        self.assertFalse(bool(self.app.tree.column("status", "stretch")))
+        self.assertGreaterEqual(int(float(self.app.tree.column("#0", "minwidth"))), 250)
+        status_width = int(float(self.app.tree.column("status", "width")))
+        self.assertTrue(160 <= status_width <= 220)
+        self.assertGreaterEqual(int(float(self.app.tree.column("update", "width"))), 220)
         self.app.tree.column("#0", width=400)
         self.assertEqual(int(float(self.app.tree.column("#0", "width"))), 400)
 
     def test_compare_progress_and_results(self) -> None:
         self.app._comparing = True
+        self.app._progress.reset()  # a new compare phase starts from zero
         self.app._on_compare_progress(1, 4)
-        self.assertAlmostEqual(float(self.app.progressbar["value"]), 1.0, places=1)
+        self.assertAlmostEqual(float(self.app.progressbar["value"]), 25.0, places=1)
         self.assertIn("1/4", self.app.status_label["text"])
 
         self.app._apply_comparison({
             "target": "D:/collection",
             "results": [(self.aburner, "Size differs", date(2026, 11, 14), 10, 20,
                          "D:/collection/aburner.7z")],
+            "ignored": 2,
         }, notify=False)
         self.assertFalse(self.app._comparing)
-        self.assertEqual(self.app.tree.set(self.aburner, "update"), "Size differs")
-        self.assertIn("1 size differs", self.app.status_label["text"])
+        self.assertEqual(self.app.tree.set(self.aburner, "update"), "Update")
+        self.assertIn("Compare: 0 new, 1 update, 0 current", self.app.status_label["text"])
+        self.assertIn("2 ignored: same size, newer server date",
+                      self.app.status_label["text"])
         self.assertEqual(str(self.app.compare_btn["state"]), "normal")
 
     def test_folder_path_prefix(self) -> None:
@@ -553,10 +748,12 @@ class FolderTreeTests(unittest.TestCase):
                 self.start = None
 
             def crawl(self, url, stop_check=None, scan_workers=4,  # noqa: ANN001
-                      extra_starts=()):
+                      extra_starts=(), page_cache=None, fetch_sizes=None,
+                      on_progress=None):
                 seen["url"] = url
                 seen["scan_workers"] = scan_workers
                 seen["extra_starts"] = tuple(extra_starts)
+                seen["page_cache"] = page_cache
                 return []
 
             def target_path(self, url):  # noqa: ANN001
@@ -578,6 +775,7 @@ class FolderTreeTests(unittest.TestCase):
         self.assertEqual(seen["url"], BASE_URL)
         self.assertEqual(seen["scan_workers"], 8)
         self.assertEqual(seen["extra_starts"], FULL_SITE_EXTRA_ROOTS)
+        self.assertIsNotNone(seen["page_cache"])
         self.assertEqual(self.app._scan_base_url, BASE_URL)
 
 

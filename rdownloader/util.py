@@ -9,12 +9,33 @@ from dataclasses import dataclass
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 _URL_RE = re.compile(r"""https?://[^\s"'<>]+""")
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_H5AI_DATE_RE = re.compile(r"\b(\d{4})-([A-Za-z]{3})-(\d{2})\b")
+_SIZE_RE = re.compile(r"([\d.]+)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)\b",
+                      re.IGNORECASE)
+_MONTHS = {name: index for index, name in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun",
+     "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+_SIZE_UNITS = {
+    "b": 1,
+    "kb": 1000, "kib": 1024,
+    "mb": 1000 ** 2, "mib": 1024 ** 2,
+    "gb": 1000 ** 3, "gib": 1024 ** 3,
+    "tb": 1000 ** 4, "tib": 1024 ** 4,
+}
 _SKIP_SCHEMES = ("javascript:", "mailto:", "data:", "tel:")
+_RATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?(?:/s|ps)?\s*$",
+                      re.IGNORECASE)
+#: Windows refuses these names even with an extension (``CON.txt`` is reserved).
+_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul",
+     *(f"com{number}" for number in range(1, 10)),
+     *(f"lpt{number}" for number in range(1, 10))}
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -53,13 +74,28 @@ def format_eta(seconds: float) -> str:
 def sanitize_filename(name: str) -> str:
     """Make *name* safe to use as a Windows file or folder name."""
     cleaned = _BAD_CHARS.sub("_", name).strip().strip(".")
-    return cleaned or "download"
+    if not cleaned:
+        return "download"
+    if cleaned.split(".", 1)[0].lower() in _RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned
 
 
 def clean_url(text: str) -> str:
     """Pull the first http(s) URL out of possibly pasted/quoted text."""
     match = _URL_RE.search(text)
     return match.group(0).rstrip(".,;)'") if match else text.strip()
+
+
+def parse_rate(text: str) -> float:
+    """Parse ``500``, ``500K``, ``2M`` or ``1.5MB/s`` into a per-second number."""
+    match = _RATE_RE.match(str(text))
+    if not match:
+        raise ValueError(f"not a valid rate: {text!r}")
+    value = float(match.group(1))
+    prefix = match.group(2).lower()
+    multiplier = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
+    return value * multiplier[prefix]
 
 
 class _LinkParser(HTMLParser):
@@ -136,6 +172,110 @@ class _RowParser(HTMLParser):
             self._row = None
 
 
+class _TableListingParser(HTMLParser):
+    """Parse the h5ai-style ``<table id="list">`` used by RetroRoms BDA."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[dict[str, str]] = []
+        self._in_list = False
+        self._table_depth = 0
+        self._thead = 0
+        self._row: dict[str, str] | None = None
+        self._cell = ""
+        self._text = ""
+        self._href = ""
+
+    def handle_starttag(self, tag: str, attrs) -> None:  # noqa: ANN001
+        attributes = dict(attrs)
+        if tag == "table":
+            if not self._in_list and (attributes.get("id") or "").lower() == "list":
+                self._in_list = True
+                self._table_depth = 1
+            elif self._in_list:
+                self._table_depth += 1
+            return
+        if not self._in_list:
+            return
+        if tag == "thead":
+            self._thead += 1
+        elif tag == "tr":
+            self._row = {"link": "", "href": "", "size": "", "date": ""}
+        elif tag == "td" and self._row is not None:
+            self._cell = attributes.get("class") or ""
+            self._text = ""
+            self._href = ""
+        elif tag == "a" and self._cell:
+            self._href = (attributes.get("href") or "").strip()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_list and self._row is not None and self._cell and not self._thead:
+            self._text += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table" and self._in_list:
+            self._table_depth -= 1
+            if self._table_depth <= 0:
+                self._in_list = False
+            return
+        if not self._in_list:
+            return
+        if tag == "thead":
+            if self._thead:
+                self._thead -= 1
+        elif tag == "td" and self._row is not None and self._cell:
+            if "link" in self._cell:
+                self._row["link"] = self._text.strip()
+                self._row["href"] = self._href
+            elif "size" in self._cell:
+                self._row["size"] = self._text.strip()
+            elif "date" in self._cell:
+                self._row["date"] = self._text.strip()
+            self._cell = ""
+            self._text = ""
+        elif tag == "tr" and self._row is not None:
+            if self._row["link"] and not self._thead:
+                self.rows.append(self._row)
+            self._row = None
+
+
+_TABLE_LIST_RE = re.compile(r'<table\b[^>]*\bid=["\']list["\']', re.IGNORECASE)
+
+
+def _extract_table_listing(page_html: str, page_url: str) -> list[ListingEntry]:
+    parser = _TableListingParser()
+    parser.feed(page_html)
+    parser.close()
+
+    entries: list[ListingEntry] = []
+    seen: set[str] = set()
+    for row in parser.rows:
+        name = row["link"].strip()
+        if not name or name.lower().startswith("parent directory"):
+            continue
+        href = row["href"].strip()
+        if href.startswith("#") or href.lower().startswith(_SKIP_SCHEMES):
+            continue
+        is_dir = name.endswith("/") or href.endswith("/")
+        clean = name.rstrip("/").strip()
+        if not clean:
+            continue
+        if not href:
+            href = quote(clean, safe="") + ("/" if is_dir else "")
+        absolute = urljoin(page_url, href)
+        if urlparse(absolute).scheme not in ("http", "https") or absolute in seen:
+            continue
+        seen.add(absolute)
+        entries.append(ListingEntry(
+            absolute,
+            clean,
+            parse_listing_date(row["date"]),
+            "dir" if is_dir else "file",
+            None if is_dir else parse_size(row["size"]),
+        ))
+    return entries
+
+
 @dataclass(frozen=True, slots=True)
 class ListingEntry:
     """One link from a listing page, optionally with the site's date."""
@@ -144,15 +284,36 @@ class ListingEntry:
     name: str
     date: date | None = None
     kind: str | None = None  # "file" / "dir" when known from the markup
-
+    size: int | None = None  # remote byte count when it was fetched
 
 def parse_listing_date(text: str) -> date | None:
     match = _DATE_RE.search(text or "")
+    if match:
+        try:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            return None
+    match = _H5AI_DATE_RE.search(text or "")
+    if match:
+        month = _MONTHS.get(match.group(2).lower())
+        if month is not None:
+            try:
+                return date(int(match.group(1)), month, int(match.group(3)))
+            except ValueError:
+                return None
+    return None
+
+
+def parse_size(text: str) -> int | None:
+    """Parse ``1.0 MiB`` / ``353.6 KiB`` / ``1,234,567 bytes`` into bytes."""
+    normalised = re.sub(r"\bbytes?\b", "B", text or "", flags=re.IGNORECASE)
+    normalised = normalised.replace(",", "")
+    match = _SIZE_RE.search(normalised)
     if not match:
         return None
     try:
-        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    except ValueError:
+        return int(float(match.group(1)) * _SIZE_UNITS[match.group(2).lower()])
+    except (KeyError, ValueError):
         return None
 
 
@@ -160,6 +321,8 @@ NEW = "New"
 UPDATE = "Update"
 SIZE_DIFF = "Size differs"
 CURRENT = "Current"
+# On disk under the compare folder but not listed by the server (never auto-acted on).
+REMOVED = "Removed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,61 +342,156 @@ class LocalFileIndex:
 
     def __init__(self) -> None:
         self._directories: dict[Path, dict[str, LocalStat]] = {}
+        self.errors: list[tuple[Path, OSError]] = []
+
+    @staticmethod
+    def _name_key(name: str) -> str:
+        key = sanitize_filename(name)
+        return key.casefold() if os.name == "nt" else key
 
     def stat(self, path: Path) -> LocalStat | None:
         directory = self._directories.get(path.parent)
         if directory is None:
             directory = {}
             try:
-                with os.scandir(path.parent) as entries:
+                with os.scandir(fs_path(path.parent)) as entries:
                     for entry in entries:
                         try:
                             if entry.is_file():
                                 info = entry.stat()
-                                directory[entry.name] = LocalStat(info.st_size,
-                                                                 info.st_mtime)
+                                directory[self._name_key(entry.name)] = LocalStat(
+                                    info.st_size, info.st_mtime)
                         except OSError:
                             continue
-            except OSError:
-                pass
+            except OSError as error:
+                self.errors.append((path.parent, error))
             self._directories[path.parent] = directory
-        return directory.get(path.name)
+        return directory.get(self._name_key(path.name))
+
+
+@dataclass(frozen=True, slots=True)
+class NameMatch:
+    path: Path
+    stat: LocalStat
+
+
+class NameIndex:
+    """One-time recursive name index for layout-tolerant compare matching."""
+
+    def __init__(self) -> None:
+        self._by_name: dict[str, list[NameMatch]] = {}
+        self.errors: list[tuple[Path, OSError]] = []
+
+    @classmethod
+    def build(cls, root: Path) -> NameIndex:
+        index = cls()
+        root = Path(root)
+        index._walk(root)
+        return index
+
+    def _walk(self, root: Path) -> None:
+        def on_error(error: OSError) -> None:
+            path = Path(getattr(error, "filename", root) or root)
+            self.errors.append((path, error))
+
+        for dirpath, _dirnames, filenames in os.walk(fs_path(root),
+                                                     onerror=on_error):
+            directory = Path(dirpath)
+            for filename in filenames:
+                path = directory / filename
+                try:
+                    info = os.stat(fs_path(path))
+                except OSError as error:
+                    self.errors.append((path, error))
+                    continue
+                self.add_file(path, LocalStat(info.st_size, info.st_mtime))
+
+    def add_file(self, path: Path, stat: LocalStat) -> None:
+        """Register one local file under its layout-independent name key."""
+        key = LocalFileIndex._name_key(Path(path).name)
+        self._by_name.setdefault(key, []).append(NameMatch(Path(path), stat))
+
+    def entries(self) -> list[NameMatch]:
+        """Every indexed file (used to persist the index)."""
+        return [item for items in self._by_name.values() for item in items]
+
+    def candidates(self, name: str) -> list[NameMatch]:
+        return list(self._by_name.get(LocalFileIndex._name_key(name), ()))
+
+    def has_candidates(self, name: str) -> bool:
+        return bool(self.candidates(name))
+
+    def match(self, name: str, remote_size: int | None = None) -> NameMatch | None:
+        candidates = self.candidates(name)
+        if remote_size is not None:
+            candidates = [item for item in candidates
+                          if item.stat.size == remote_size]
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
 
 
 def compare_stat(remote: date | None, remote_size: int | None,
-                 local: LocalStat | None) -> tuple[str, date | None, int | None]:
-    """Compare remote metadata with an indexed local file (``None`` = missing)."""
+                 local: LocalStat | None,
+                 trust_dates: bool = False) -> tuple[str, date | None, int | None]:
+    """Compare remote metadata with an indexed local file (``None`` = missing).
+
+    Size is authoritative when known: equal sizes are current even if the
+    server date changed. When the size is unavailable, an existing local file
+    stays current unless *trust_dates* explicitly opts into date-only updates.
+    """
     if local is None:
         return NEW, None, None
     local_date = date.fromtimestamp(local.mtime)
-    if remote is not None and local_date < remote:
+    if remote_size is not None:
+        if remote_size != local.size:
+            return UPDATE, local_date, local.size
+        if trust_dates and remote is not None and local_date < remote:
+            return UPDATE, local_date, local.size
+        return CURRENT, local_date, local.size
+    # Without a reliable remote size, a newer date alone is not enough:
+    # server listings change dates without changing the file.
+    if trust_dates and remote is not None and local_date < remote:
         return UPDATE, local_date, local.size
-    if remote_size is not None and remote_size != local.size:
-        return SIZE_DIFF, local_date, local.size
     return CURRENT, local_date, local.size
 
 
+def ignored_date_change(remote: date | None, remote_size: int | None,
+                        local: LocalStat | None,
+                        trust_dates: bool = False) -> bool:
+    """True when only the server date changed but the byte size is identical."""
+    if trust_dates or local is None or remote is None or remote_size is None:
+        return False
+    if remote_size != local.size:
+        return False
+    return date.fromtimestamp(local.mtime) < remote
+
+
 def compare_file(remote: date | None, remote_size: int | None,
-                 local_path: Path) -> tuple[str, date | None, int | None]:
+                 local_path: Path,
+                 trust_dates: bool = False) -> tuple[str, date | None, int | None]:
     """Compare remote metadata with a local file.
 
-    Returns ``(status, local_date, local_size)``. A newer remote date wins over
-    a size difference; a size difference is reported when dates are not newer.
+    Returns ``(status, local_date, local_size)``. Known sizes decide the
+    result; dates fall back only when the remote size is unavailable.
     """
     try:
-        info = local_path.stat()
+        info = fs_path(local_path).stat()
     except OSError:
-        return compare_stat(remote, remote_size, None)
-    return compare_stat(remote, remote_size, LocalStat(info.st_size, info.st_mtime))
+        return compare_stat(remote, remote_size, None, trust_dates)
+    return compare_stat(remote, remote_size,
+                        LocalStat(info.st_size, info.st_mtime), trust_dates)
 
 
-def compare_dates(remote: date | None, local_path: Path) -> tuple[str, date | None]:
+def compare_dates(remote: date | None, local_path: Path,
+                  trust_dates: bool = False) -> tuple[str, date | None]:
     """Compare a remote listing date with the local file's modification date.
 
     Returns ``(status, local_date)`` where status is ``New`` (no local file),
-    ``Update`` (remote is newer) or ``Current`` (local is same/newer/unknown).
+    ``Update`` (only when *trust_dates* is on and the remote is newer), or
+    ``Current``.
     """
-    status, local, _ = compare_file(remote, None, local_path)
+    status, local, _ = compare_file(remote, None, local_path, trust_dates)
     return status, local
 
 
@@ -245,9 +503,12 @@ def path_in(root: Path, file_url: str, base_url: str) -> Path:
 def extract_listing(page_html: str, page_url: str) -> list[ListingEntry]:
     """Return listing rows (with dates when the site provides them).
 
-    Falls back to plain link extraction for pages without ``div.row`` markup,
-    such as an ad-hoc HTTP server or a future layout change.
+    Supports the site's ``div.row`` rows and the h5ai-style table used by
+    RetroRoms BDA, and falls back to plain link extraction for unknown pages.
     """
+    if _TABLE_LIST_RE.search(page_html):
+        return _extract_table_listing(page_html, page_url)
+
     parser = _RowParser()
     parser.feed(page_html)
     parser.close()
@@ -265,8 +526,9 @@ def extract_listing(page_html: str, page_url: str) -> list[ListingEntry]:
             seen.add(absolute)
             name = row["name"].strip() or unquote(os.path.basename(urlparse(absolute).path))
             kind = "file" if row.get("meta_seen") == "1" else "dir"
+            size = parse_size(row["meta"]) if kind == "file" else None
             entries.append(ListingEntry(absolute, name, parse_listing_date(row["meta"]),
-                                        kind))
+                                        kind, size))
         return entries
 
     return [ListingEntry(url, unquote(os.path.basename(urlparse(url).path)))
@@ -326,23 +588,46 @@ def classify_entry(entry: ListingEntry, page_url: str) -> Link | None:
 # --------------------------------------------------------------------------- #
 # local path mapping
 # --------------------------------------------------------------------------- #
+def _site_strip_root(file_url: str) -> str:
+    from .sites import site_for_url
+
+    site = site_for_url(file_url)
+    return site.strip_root if site is not None else ""
+
+
 def _relative_parts(file_url: str, base_url: str) -> list[str]:
     file_path = urlparse(file_url).path
     base_path = urlparse(base_url).path.rstrip("/")
     if file_path.startswith(base_path + "/"):
         relative = file_path[len(base_path) + 1:]
-        return [sanitize_filename(unquote(part)) for part in relative.split("/") if part]
-    return [sanitize_filename(unquote(os.path.basename(file_path)))]
+        parts = [sanitize_filename(unquote(part))
+                 for part in relative.split("/") if part]
+    else:
+        parts = [sanitize_filename(unquote(os.path.basename(file_path)))]
+
+    strip = _site_strip_root(file_url)
+    if strip and len(parts) > 1 and parts[0].casefold() == strip.casefold():
+        parts = parts[1:]
+    return parts
 
 
 def local_path_for(file_url: str, base_url: str) -> Path:
     """On-disk path (relative to the output folder) mirroring the site tree."""
     file_path = urlparse(file_url).path
     base_path = urlparse(base_url).path.rstrip("/")
-    root_name = sanitize_filename(unquote(os.path.basename(base_path)) or "downloads")
 
     if file_path.startswith(base_path + "/"):
-        return Path(root_name, *_relative_parts(file_url, base_url))
+        parts = _relative_parts(file_url, base_url)
+        if base_path:
+            root_name = sanitize_filename(unquote(os.path.basename(base_path))
+                                          or "downloads")
+            strip = _site_strip_root(file_url)
+            if strip and root_name.casefold() == strip.casefold():
+                return Path(*parts)
+            return Path(root_name, *parts)
+        # A site-root scan already contains the top-level folders; adding a
+        # synthetic root here would duplicate names such as ``downloads/``.
+        return Path(*parts)
     # The URL *is* the file (single-file download) or lives elsewhere.
     return Path(sanitize_filename(unquote(os.path.basename(file_path))))
 
@@ -357,6 +642,51 @@ def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent.parent
+
+
+def normalize_user_path(value: str | Path) -> Path:
+    """Normalise user-entered paths, including forward-slash UNC paths."""
+    text = str(value).strip()
+    if os.name == "nt" and text.startswith("//") and not text.startswith("///"):
+        text = "\\\\" + text[2:].replace("/", "\\")
+    return Path(text)
+
+
+def fs_path(path: Path) -> Path:
+    """Extended-length path on Windows so names over 260 characters work."""
+    if os.name != "nt":
+        return path
+    text = os.path.abspath(str(path))
+    if text.startswith("\\\\?\\"):
+        return path
+    if len(text) < 240:
+        return path
+    if text.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + text[2:])
+    return Path("\\\\?\\" + text)
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write *text* to *path* through a temporary file and ``os.replace``.
+
+    A crash mid-write then leaves either the old or the new content, never a
+    half-written settings file, cache or ledger.
+    """
+    path = fs_path(Path(path))
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #

@@ -3,15 +3,18 @@
 
 from pathlib import Path
 
+import webview
+
 PROJECT_ROOT = Path(SPECPATH)
+WEBVIEW_HOOKS = Path(webview.__file__).resolve().parent / "__pyinstaller"
 
 a = Analysis(
     [str(PROJECT_ROOT / "rdownloader.py")],
     pathex=[str(PROJECT_ROOT)],
     binaries=[],
     datas=[],
-    hiddenimports=[],
-    hookspath=[],
+    hiddenimports=["webview", "webview.platforms.edgechromium"],
+    hookspath=[str(WEBVIEW_HOOKS)],
     hooksconfig={},
     runtime_hooks=[],
     excludes=["pytest"],

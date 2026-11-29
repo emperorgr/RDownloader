@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -87,6 +88,33 @@ class FeedCacheTests(unittest.TestCase):
         self.assertEqual(self.cache.clear(), 1)
         self.assertEqual(self.cache.load(), {})
         self.assertEqual(self.cache.clear(), 0)
+
+    def test_prune_removes_old_entries(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.cache.path.write_text(json.dumps({
+            "version": 1,
+            "seen": {
+                "old": (now - timedelta(days=400)).isoformat(),
+                "fresh": (now - timedelta(days=2)).isoformat(),
+            },
+        }), encoding="utf-8")
+
+        self.cache.mark([], max_age_days=90)
+
+        seen = self.cache.load()
+        self.assertNotIn("old", seen)
+        self.assertIn("fresh", seen)
+
+    def test_prune_limits_entry_count(self) -> None:
+        now = datetime.now(timezone.utc)
+        seen = {f"link-{index}": (now - timedelta(days=index)).isoformat()
+                for index in range(10)}
+        self.cache.path.write_text(json.dumps({"version": 1, "seen": seen}),
+                                   encoding="utf-8")
+
+        self.cache.mark([], max_age_days=3650, max_entries=3)
+
+        self.assertEqual(len(self.cache.load()), 3)
 
 
 if __name__ == "__main__":

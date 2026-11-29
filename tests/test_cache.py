@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,6 +28,7 @@ class ScanCacheTests(unittest.TestCase):
         path = self.cache.save(URL, self.entries)
         self.assertIsNotNone(path)
         self.assertTrue(path.exists())
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
         snapshot = self.cache.load(URL)
         self.assertIsNotNone(snapshot)
@@ -62,11 +64,46 @@ class ScanCacheTests(unittest.TestCase):
         assert snapshot is not None
         self.assertEqual([entry.kind for entry in snapshot.entries], ["dir", "file"])
 
+    def test_sizes_round_trip(self) -> None:
+        entries = [ListingEntry(URL + "/Game.7z", "Game.7z", date(2026, 11, 14),
+                                "file", 12345)]
+        self.cache.save(URL, entries)
+        snapshot = self.cache.load(URL)
+        assert snapshot is not None
+        self.assertEqual(snapshot.entries[0].size, 12345)
+
+    def test_old_cache_without_size_loads_as_unknown(self) -> None:
+        path = self.cache.save(URL, self.entries)
+        assert path is not None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        for item in payload["files"]:
+            item.pop("size", None)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        snapshot = self.cache.load(URL)
+        assert snapshot is not None
+        self.assertIsNone(snapshot.entries[0].size)
+
     def test_corrupt_cache_is_ignored(self) -> None:
         path = self.cache.save(URL, self.entries)
         assert path is not None
         path.write_text("{not json", encoding="utf-8")
         self.assertIsNone(self.cache.load(URL))
+
+    def test_max_age_rejects_old_snapshots(self) -> None:
+        path = self.cache.save(URL, self.entries)
+        assert path is not None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["scanned_at"] = (datetime.now() - timedelta(hours=48)).isoformat(
+            timespec="seconds")
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+        self.assertIsNone(self.cache.load(URL, max_age_hours=24))
+        self.assertIsNotNone(self.cache.load(URL))
+        self.assertIsNotNone(self.cache.load(URL, max_age_hours=72))
+        self.assertGreater(self.cache.age_hours(URL) or 0.0, 47.0)
+
+    def test_age_hours_is_none_for_missing_cache(self) -> None:
+        self.assertIsNone(self.cache.age_hours(URL))
 
     def test_clear(self) -> None:
         self.cache.save(URL, self.entries)

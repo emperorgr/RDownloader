@@ -6,7 +6,7 @@ import html
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -109,6 +109,9 @@ def matches_item(item: FeedItem, path_prefix: str = "", query: str = "",
 class FeedCache:
     """Remembers which RSS links have already been reported to the user."""
 
+    MAX_ENTRIES = 5000
+    MAX_AGE_DAYS = 90
+
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
@@ -124,9 +127,37 @@ class FeedCache:
             return {}
         return {str(key): str(value) for key, value in seen.items()}
 
-    def mark(self, items: list[FeedItem]) -> set[str]:
+    @staticmethod
+    def _timestamp(value: str) -> datetime | None:
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+
+    def _prune(self, seen: dict[str, str], now: datetime,
+               max_age_days: int, max_entries: int) -> dict[str, str]:
+        cutoff = now - timedelta(days=max(0, max_age_days))
+        kept: dict[str, str] = {}
+        for link, stamp in seen.items():
+            when = self._timestamp(stamp)
+            if when is None or when >= cutoff:
+                kept[link] = stamp
+        if max_entries > 0 and len(kept) > max_entries:
+            ordered = sorted(kept.items(),
+                             key=lambda pair: self._timestamp(pair[1]) or now,
+                             reverse=True)
+            kept = dict(ordered[:max_entries])
+        return kept
+
+    def mark(self, items: list[FeedItem], max_age_days: int | None = None,
+             max_entries: int | None = None) -> set[str]:
         """Record *items* and return the links that were not seen before."""
-        seen = self.load()
+        seen = self._prune(self.load(), datetime.now(timezone.utc),
+                           self.MAX_AGE_DAYS if max_age_days is None else max_age_days,
+                           self.MAX_ENTRIES if max_entries is None else max_entries)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         new_links = {item.link for item in items if item.link not in seen}
         for item in items:

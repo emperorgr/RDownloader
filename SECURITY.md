@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| 1.0.x | yes |
+| 1.2.x | yes |
 | older | no |
 
 ## Reporting a vulnerability
@@ -22,8 +22,11 @@ the current 1.0.x line and credited in the release notes unless you ask otherwis
 
 ## Scope notes
 
-- The application downloads files over HTTPS from the source site and writes them to a
-  folder chosen by the user.
-- It stores no credentials and sends no telemetry.
-- Local state is limited to `.rdownloader_state.cfg`, `.rdownloader_done.cfg` and the `cache/`
-  folder next to the executable.
+- The application downloads files over HTTPS from the selected source site and writes
+  them to a folder chosen by the user.
+- It stores no credentials and sends no telemetry. A Netscape `cookies.txt` remains
+  under the user's control; only its path is saved. The embedded login keeps the
+  captured session in memory for the current run.
+- Local state includes `.rdownloader_state.cfg`, `.rdownloader_done.cfg`, `queue.json`,
+  `limits.json`, `logs/` and the `cache/` folder next to the executable (or under
+  `%APPDATA%\RDownloader` when the application folder is read-only).
