@@ -1,6 +1,6 @@
 # RDownloader
 
-**Version 1.1.0** · A recursive, resumable downloader for
+**Version 1.3.0** · A recursive, resumable downloader for
 the supported source sites, with both a command-line interface and a Tkinter GUI.
 Packaged as a single Windows executable.
 
@@ -63,7 +63,7 @@ downloaded again or counted against the 24-hour allowance.
   including the `FLAC` and `DATs` sections that are not linked from the main listing
 - Collapsible tree with per-file and per-folder tick boxes (folder tick selects its subtree)
 - Click any column header to sort (folders stay grouped first); all columns are resizable
-- **Only changes** filter hides `Current` files and empty folders, leaving just what needs work
+- **Only changes** filter hides files whose Update column reads `None` and empty folders, leaving just what needs work
 - **Failed (N)** groups the last run's errors by cause with copy/retry actions
 - The file list appears as soon as the scan finishes. Remote sizes are then fetched in
   the background (batches, `Fetching sizes: N/M` in the status line); the Size column
@@ -222,19 +222,22 @@ inspect it. Older `scan_cache\` / `feed_cache.json` files are moved there automa
 ### File list columns
 
 Click a column header to sort ascending/descending (folders stay grouped first); drag
-the separators to resize any column. **Only changes** hides `Current` rows and folders
+the separators to resize any column. **Only changes** hides rows whose Update column reads `None` and folders
 with no differences.
 
 | Column | Meaning |
 | --- | --- |
-| Sel | Tick box. Click it to select/deselect; folder ticks select the whole subtree (�?? = partial) |
-| Size | Remote size once checked, otherwise download progress |
-| Modified | Date shown by the site's listing for that file; folder rows show the newest date below them |
-| Local | Where the local match came from: `same path`, `other folder: <folder>`, `ambiguous`, or blank for `New`. Folder rows show `matched/total` files |
-| Local size | Byte size of the matching local file when known |
+| Sel | Tick box. Click it to select/deselect; folder ticks select the whole subtree (partial = partly ticked) |
+| Remote size | Size on the server once checked (folder rows: total of the known sizes below; `~` while some are still unknown, `—` while none is known); otherwise download progress |
+| Local size | Byte size of the matching local file (folder rows: total of the matched files below) |
+| Remote date | Date shown by the site's listing for that file; folder rows show the newest date below them |
+| Local date | Modification date of the matching local file (folder rows: the newest matched local file below them) |
+| Match | Where the local match came from: `same path`, `other folder: <folder>`, `ambiguous`, or blank for `New`. Folder rows show `matched/total` files |
 | Tags | Region/language tags parsed from the ROM name (for example `USA · En`). Hidden automatically while no visible row has a tag |
-| Update | `Pending…` while the file's folder still has sizes/content to verify, then `New`, `Update`, `Current`, or `Current (repacked)` when a `.7z` / `.zip` has the same files inside (see below). Folder rows summarise their contents (`10 new, 15 upd`) only once the whole folder is finished |
+| Update | `Pending…` while the file's folder still has sizes/content to verify. Files show `New`, `Update`, `To delete` (local file with no server counterpart) or `None` when nothing changed (this includes a repacked `.7z` / `.zip` with the same files inside). Folder rows summarise the finished folder as `12 upd, 3 new, 5 to delete`, or `None` when nothing changed |
 | Status | Selection/download status: Pending / Not selected / Downloading / Downloaded / Skipped / Failed |
+| Local path | Full local path of the matched file (hidden by default; right-click a heading to show it) |
+
 
 While a compare, size fetch or content check runs, folder rows and their files stay
 `Pending…` and the global `New`/`Updates`/`Current` counters show `—`. A folder flips to
@@ -244,9 +247,10 @@ new + updates**, **Select All** and the Download button counts only use finished
 With **Only changes** on, a pending folder stays visible (its children are hidden until
 it finishes).
 
-The **File** column stretches to fill the window; **Status** and **Update** keep a
-content-sized width (about 160–220 px for Status and 220 px or more for Update), and the
-numeric/size columns stay compact. These widths are kept when the window is resized or a
+Every column can be dragged wider or narrower (small minimum widths, nothing is locked).
+The **File** column stretches with the window and stays resizable. Column widths are saved
+with the other settings and restored at start-up within sane limits. **More > Reset
+columns** puts every width, the column visibility and the sort order back to the defaults.
 font scale/theme is selected.
 
 **Repacked .7z / .zip archives.** When a remote `.7z` or `.zip` differs in size from the
@@ -266,7 +270,8 @@ Range requests; encrypted 7z archives stay `Update` (encrypted zips are still re
 from their central directory).
 
 Check **Entire site** to scan from `https://source.invalid/` instead of the URL in the box.
-The statistics line shows site-wide `New`, `Updates` and `Current` counts, plus the
+The statistics line shows site-wide `New`, `Updates` and `Current` counts, the number of
+files to delete (`To delete`) when there are any, plus the
 number of date-only changes ignored because the size matched. While files are still being
 verified those counters show `—`; only finished folders and files contribute. Use **Select
 new + updates** in the right-click menu (or Ctrl+Shift+U) to tick everything that needs
@@ -286,40 +291,56 @@ downloading.
   compared. The folder is remembered between runs. The mapped path is tried first. If it is missing and **Match files by name**
   is enabled, the app indexes the compare folder in a background thread as soon as the
   path is set (`Indexing local folder…`) and falls back to name + size (or a unique name
-  when the size is unknown). The index is cached per folder under the cache folder
-  (`local_index/`); only folders whose modification time changed are read again. The
+  when the size is unknown). A name match never uses a file whose folder belongs to another
+  scanned remote folder: a local `nes\game.7z` is never the match of a remote
+  `spectrum/game.7z` when the scan also has a `nes` folder, so that file is **New** and goes
+  to `spectrum\game.7z`. Files in unrelated folders (a reorganised flat folder, `_Extra`) still
+  match by name when the match is unique. The index is cached per folder under the cache folder
+  (`local_index/`); at startup and on load the saved index is shown immediately and a
+  quick background refresh only re-stats folders, re-reading a folder (and its files)
+  only when its modification time changed. Removed files and folders are dropped and new
+  ones added. The cache is written atomically and checkpointed during a long build, so an
+  interrupted build resumes. The
   Compare row has **Update index** next to a status label (for example
   `Index: 15,631 files · updated 2 h ago`). It runs in a background thread with a progress
-  bar and becomes **Cancel index** while running. Right-click it for **Full rebuild**, which
-  ignores the cache. **Update local index** (Settings > Advanced), **More > Index local
-  folder now** and the right-click menu on empty space start the same index and never
+  bar and becomes **Cancel index** while running. **Update index** forces a full rebuild;
+  right-click it for **Update (changed folders only)**. **Update local index**
+  (Settings > Advanced), **More > Index local folder now** and the right-click menu on
+  empty space start the same index and never
   block the window; a second start while one is running is refused. This handles flat collections,
   extra wrapper folders and files kept under different platform folders. Missing remote
   sizes are fetched for files that exist locally. An unreadable compare folder is
   reported as `Compare folder not reachable: ...` instead of showing everything as New.
-- **Removed files:** after a **Compare** (whole scan, a focused folder, or **Compare this
-  folder with local folder�??**), files that are on disk under the compared folder but match
-  no file on the server are listed as `Removed` (Update column `Removed`, Status `Not on
-  server`, Size = local size). A local folder with no remote counterpart at all is shown
-  as its own folder row marked `Removed`, and every file below it is counted as Removed.
-  They are never selected and never downloaded. Only files inside the start URL's mapped
-  folder are considered, with the same extension filter as the scan; sidecars
-  (`.rdownloader_*`, `.rdpart`, `.rdpart.json`), the app's session-cookie file, hidden
-  files and anything already inside `_removed` are ignored. Turn detection off with **Settings >
-  Advanced > Detect files removed on the server**. Nothing is deleted automatically.
-  Right-click a Removed row or folder, or use **Removed files** in the selection toolbar, to:
-  - **Keep (hide)**, the default: hides the rows for this session only.
-  - **Move to _removed folder**: moves each file to `<compare folder>\_removed\<same path>`
-    after a confirmation with the count and total size. Existing files are never overwritten.
-  - **Delete permanently**: after a confirmation with the count and size; more than 50 files
-    ask a second time.
+- **Files to delete:** after a **Compare** (whole scan, a focused folder, or **Compare this
+  folder with local folder…**), a local file is listed as `To delete` (Update column; Status
+  `Not on server`) when it sits in a folder that belongs to a scanned remote folder, no
+  remote file was matched to it (a by-name match counts as a match, but never from a folder
+  that belongs to another scanned remote folder, so a file in `nes` is claimed only by its own
+  `nes` counterpart),
+  and it is not a sidecar, partial download, the session-cookie file, a hidden file or a file
+  inside `_removed`. Only the local folders of the scanned remote folders are checked, so
+  a local-only folder such as `_Extra`, or a local sub-folder that has no remote counterpart
+  (for example `FBNeo` inside `32x`), is never listed, counted or offered for deletion; loading
+  only one remote sub-folder checks only its local folder. Folder rows count them in the Update
+  text (`5 to delete`) and the status line shows `To delete: N`. Turn detection off with
+  **Settings > Advanced > Detect files removed on the server**. Nothing is deleted automatically.
+  Use the **Files to delete** menu in the toolbar, or right-click a folder and choose
+  **Review files to delete in this folder…**:
+  - **Select files to delete** highlights the rows (they are never ticked for download).
+  - **Show list…** opens the list with local size, local date and path, and the same actions.
+  - **Move to _removed folder…** moves each file to `<compare folder>\_removed\<same path>`
+    after a confirmation with the count, the total size and a sample of paths. Existing files
+    are never overwritten.
+  - **Delete permanently…** asks for confirmation with the count, the size and a sample of
+    paths; more than 50 files ask a second time.
+  - **Hide from list** (in the list dialog) hides the rows for this session only.
   Every move and delete is written to the log. See `docs/troubleshooting.md`.
-- **Local**, **Local size** and **Local path** columns show how each file was matched:
-  `same path` for the mirrored location, `other folder: <name>` for a by-name match,
-  `ambiguous` when several files could match, and blank for `New`. Local size is the
-  matching file's byte size when known. Local path is hidden by default; right-click a
-  column heading to show it. A path matched by name in another folder is marked
-  `(matched by name)`. The log sample shows sizes for updates, for example
+  Every move and delete is written to the log. See `docs/troubleshooting.md`.
+- **Match**, **Local size**, **Local date** and **Local path** columns show how each file was
+  matched: `same path` for the mirrored location, `other folder: <name>` for a by-name match,
+  `ambiguous` when several files could match, and blank for `New`. Local path is hidden by
+  default; right-click a column heading to show it. A path matched by name in another folder
+  is marked `(matched by name)`. The log sample shows sizes for updates, for example
   `Update (local 1.2 MB, server 1.4 MB)`.
 - **More > Export compare report…** writes a CSV (UTF-8 with BOM for Excel) with one row
   per compared file and per Removed file: status, remote path, remote size, local path,
@@ -338,7 +359,7 @@ downloading.
 - **Resume** (toolbar, menu or Ctrl+Shift+R) appears after you press **Stop** during a
   download and continues only the files that were not finished; partial transfers resume
   with HTTP Range. Stop now aborts within a chunk and always returns the UI to an idle state.
-- **Only changes** hides rows whose comparison is `Current`; Select All and Download
+- **Only changes** hides rows whose Update column reads `None`; Select All and Download
   Selected then act on the visible changed files only.
 - To compare one remote folder with an existing collection, right-click the folder and
   choose **Compare this folder with local folder…**. It uses the main window's Compare
@@ -417,7 +438,8 @@ Pressing **Stop** (or cancelling a single row from its right-click menu) keeps t
 remaining files in `queue.json`; the next launch offers to resume them, including
 partially transferred `.rdpart` files. **Retry failed** re-runs only the files that
 failed in the last batch, and **Failed (N)** opens a window grouping the errors with
-**Copy URLs** and retry actions. Every run also writes an audit manifest to
+**Copy URLs** and retry actions. A file that finished with the wrong size on disk is
+listed as **Incomplete** and is retried the same way. Every run also writes an audit manifest to
 `<output>\.rdownloader_runs\run-<timestamp>.json` with status, size, destination and
 error for each file.
 
@@ -497,7 +519,7 @@ The updater is disabled unless `RDOWNLOADER_UPDATE_URL` names an HTTPS JSON mani
 
 ```json
 {
-  "version": "1.1.0",
+  "version": "1.3.0",
   "url": "https://example.com/RDownloader.exe",
   "sha256": "<64 hex characters>",
   "notes": "What changed"
@@ -678,6 +700,9 @@ python -m venv .venv
    the remote size: equal/larger is skipped, smaller is resumed from its current length.
    Failed requests retry with jittered back-off.
 4. **Finish** — the CLI prints a one-line summary; the GUI shows counts, volume, speed and ETA.
+   The GUI then reads each file of the run from disk again (only the folders that received
+   files are listed again) and updates its rows, so Local size, Update and **Only changes**
+   reflect what is actually there.
 
 ## Notes
 

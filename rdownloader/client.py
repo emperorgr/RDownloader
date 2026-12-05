@@ -12,7 +12,7 @@ import re
 import shutil
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.cookiejar import LoadError, MozillaCookieJar
@@ -44,6 +44,7 @@ from .util import (
     ProgressBar,
     classify_entry,
     display_path_for,
+    download_target,
     extract_listing,
     fs_path,
     human_bytes,
@@ -435,9 +436,8 @@ class RDownloaderClient:
         with cf.ThreadPoolExecutor(max_workers=max(1, min(workers, 8))) as pool:
             sizes = list(pool.map(size_of, missing))
         mapping = {entry.url: size for entry, size in zip(missing, sizes)}
-        return [ListingEntry(entry.url, entry.name, entry.date, entry.kind,
-                             entry.size if entry.size is not None
-                             else mapping.get(entry.url))
+        return [entry if entry.size is not None
+                else replace(entry, size=mapping.get(entry.url))
                 for entry in entries]
 
     # -- crawling ---------------------------------------------------------- #
@@ -621,10 +621,18 @@ class RDownloaderClient:
 
     def plan_download(self, file_url: str,
                       target_override: Path | None = None,
-                      known_size: int | None = None) -> DownloadPlan:
-        """Build a typed plan for one file without touching the network."""
-        target = (Path(target_override) if target_override
-                  else self.target_path(file_url))
+                      known_size: int | None = None,
+                      foreign_folders: frozenset[str] | None = None) -> DownloadPlan:
+        """Build a typed plan for one file without touching the network.
+
+        *foreign_folders* (see :func:`util.scanned_folder_keys`) makes a target
+        inside another scanned remote folder fall back to the mapped path.
+        """
+        target, warning = download_target(
+            self.opts.output, file_url, self.start or file_url,
+            target_override=target_override, foreign_folders=foreign_folders)
+        if warning is not None:
+            self._log(f"    [path] {Path(file_url).name}: {warning}")
         return DownloadPlan(file_url, target, known_size)
 
     @staticmethod
@@ -712,8 +720,10 @@ class RDownloaderClient:
     def download_file(self, file_url: str, stop_check=None,
                       overwrite: bool = False,
                       target_override: Path | None = None,
-                      known_size: int | None = None) -> DownloadResult:
-        plan = self.plan_download(file_url, target_override, known_size)
+                      known_size: int | None = None,
+                      foreign_folders: frozenset[str] | None = None) -> DownloadResult:
+        plan = self.plan_download(file_url, target_override, known_size,
+                                  foreign_folders=foreign_folders)
         target = plan.dest
         self.ensure_directory(target.parent)
         name = target.name
@@ -859,10 +869,17 @@ class RDownloaderClient:
                                     f"transfer deadline of {deadline:g}s exceeded for "
                                     f"'{name}'")
 
+                    # Verify the finished size before it is reported as downloaded.
+                    # Some servers send no Content-Length; then the size listed
+                    # earlier (known_size) is the only expectation we have.
                     written = _file_size(work) or 0
-                    if total is not None and written != total:
+                    expected_size = total if total is not None else known_size
+                    if expected_size is not None and written != expected_size:
+                        if written > expected_size:
+                            _remove(work)
+                            _remove(meta_path)
                         raise OSError(f"size mismatch for '{name}': expected "
-                                      f"{total} bytes, got {written}")
+                                      f"{expected_size} bytes, got {written}")
 
                     if expected is not None:
                         actual = file_digest(work, expected.algorithm)

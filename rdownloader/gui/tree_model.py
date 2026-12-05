@@ -24,7 +24,6 @@ from urllib.parse import unquote, urlparse
 from ..cache import PageCache, ScanCache
 from ..archive_sig import is_archive_pair
 from ..checksum import ChecksumError, ChecksumIndex, VerifyResult, verify_tree
-from ..content_check import CURRENT_REPACKED_LABEL, REPACKED
 from ..feed import FeedCache, matches_item, parse_feed
 from ..client import DownloadStopped, RDownloaderClient
 from ..config import (
@@ -63,6 +62,7 @@ from ..util import (
     format_eta,
     format_speed,
     human_bytes,
+    parse_size,
     local_path_for,
     normalize_user_path,
     path_in,
@@ -192,15 +192,12 @@ class TreeModelMixin:
                              command=lambda: self._start_rss_check("", iid))
             menu.add_separator()
 
-        removed_here = self._removed_iids_under(iid) if iid else []
-        if removed_here:
-            count = len(removed_here)
-            menu.add_command(label=f"Keep {count:,} removed (hide)",
-                             command=lambda: self._removed_action("keep", removed_here))
-            menu.add_command(label=f"Move {count:,} removed to _removed folder\u2026",
-                             command=lambda: self._removed_action("move", removed_here))
-            menu.add_command(label=f"Delete {count:,} removed permanently\u2026",
-                             command=lambda: self._removed_action("delete", removed_here))
+        if iid and self._is_folder(iid):
+            removed_here = self._removed_iids_under(iid)
+            menu.add_command(label="Review files to delete in this folder\u2026",
+                             command=lambda: self._show_removed_list(
+                                 removed_here, "Files to delete in this folder"),
+                             state="normal" if removed_here else "disabled")
             menu.add_separator()
 
         if not iid:
@@ -270,25 +267,23 @@ class TreeModelMixin:
 
     @staticmethod
     def _size_sort_value(text: str) -> float:
-        match = re.search(r"([\d.]+)\s*(B|KB|MB|GB|TB)", text or "")
-        if not match:
+        # Same parser/base as the labels that human_bytes() writes; a folder's
+        # approximate "~" prefix is ignored, "—" (unknown) sorts first.
+        text = (text or "").lstrip("~").strip()
+        if not text or text in ("\u2014", "?", SIZE_WAITING):
             return -1.0
-        units = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
-        return float(match.group(1)) * units[match.group(2)]
+        value = parse_size(text)
+        return -1.0 if value is None else float(value)
 
     def _sort_key(self, iid: str, column: str):
         if column == "name":
             return self.tree.item(iid, "text").lower()
         if column in ("size", "local_size"):
             return self._size_sort_value(self.tree.set(iid, column))
-        if column in ("modified", "local"):
+        if column in ("modified", "local", "local_date"):
             return self.tree.set(iid, column) or ""
         if column == "update":
-            order = {NEW: 0, UPDATE: 1, SIZE_DIFF: 1, CURRENT: 2}
-            text = self.tree.set(iid, "update")
-            if text.startswith(CURRENT):  # "Current (repacked)" sorts with Current
-                return 2
-            return order.get(text, 4)
+            return update_sort_rank(self.tree.set(iid, "update"))
         return self.tree.set(iid, column).lower()
 
     def _apply_sort(self) -> None:
@@ -322,9 +317,10 @@ class TreeModelMixin:
         sort_level("")
 
     def _update_headings(self) -> None:
-        labels = {"name": "File", "sel": "Sel", "size": "Size", "modified": "Modified",
-                  "local": "Local", "tags": "Tags", "update": "Update",
-                  "status": "Status"}
+        labels = {"name": "File", "sel": "Sel", "size": "Remote size",
+                  "local_size": "Local size", "modified": "Remote date",
+                  "local_date": "Local date", "local": "Match", "tags": "Tags",
+                  "update": "Update", "status": "Status"}
         for column, label in labels.items():
             suffix = ""
             if column == self._sort_column:
@@ -363,12 +359,21 @@ class TreeModelMixin:
         if commands:
             self.tree.tk.eval("\n".join(commands))
 
-    def _apply_change_filter(self) -> None:
+    def _apply_change_filter(self, force: bool = False) -> None:
+        """Re-apply the sort/only-changes layout when it can change the tree.
+
+        With no sort and no only-changes filter this is a no-op, so the
+        high-volume content/size batches do not move every row on each event.
+        """
+        active = bool(self.only_changes.get())
+        if not (force or active or self._sort_column or self._filter_was_active):
+            return
         self._normalize_tree()
         if self._sort_column:
             self._apply_sort()
         self._capture_tree_order()
-        if not self.only_changes.get():
+        self._filter_was_active = active
+        if not active:
             return
 
         hidden: set[str] = set()
@@ -583,6 +588,75 @@ class TreeModelMixin:
             self._display_folder_status(key)
         self._apply_change_filter()
 
+    def _account_final_file(self, url: str) -> None:
+        """Add one now-final file to its folder counts and the global stats."""
+        if url in self._file_counted or self._is_url_pending(url):
+            return
+        self._file_counted.add(url)
+        status = self._file_update.get(url, CURRENT)
+        if status == SIZE_DIFF:
+            status = UPDATE
+        remote_date = self._file_remote_date.get(url)
+        for key in self._file_folders.get(url, ()):
+            if status == NEW:
+                self._folder_new[key] = self._folder_new.get(key, 0) + 1
+            elif status == UPDATE:
+                self._folder_updates[key] = self._folder_updates.get(key, 0) + 1
+            else:
+                self._folder_current[key] = self._folder_current.get(key, 0) + 1
+            if remote_date is not None:
+                newest = self._folder_dates.get(key)
+                if newest is None or remote_date > newest:
+                    self._folder_dates[key] = remote_date
+            self._dirty_folders.add(key)
+        stats = self.remote_stats
+        if status == NEW:
+            stats["new"] += 1
+        elif status == UPDATE:
+            stats["update"] += 1
+        else:
+            stats["current"] += 1
+
+    def _adjust_final_file(self, url: str, old_status: str,
+                           new_status: str) -> None:
+        """Move a counted file from one status bucket to another."""
+        if url not in self._file_counted:
+            return
+        if old_status == SIZE_DIFF:
+            old_status = UPDATE
+        if new_status == SIZE_DIFF:
+            new_status = UPDATE
+        if old_status == new_status:
+            return
+        old_map = {NEW: self._folder_new, UPDATE: self._folder_updates,
+                   CURRENT: self._folder_current}
+        old_bucket = old_map.get(old_status, self._folder_current)
+        new_bucket = old_map.get(new_status, self._folder_current)
+        for key in self._file_folders.get(url, ()):
+            old_bucket[key] = max(0, old_bucket.get(key, 0) - 1)
+            new_bucket[key] = new_bucket.get(key, 0) + 1
+            self._dirty_folders.add(key)
+        stats = self.remote_stats
+        for name, status in (("new", NEW), ("update", UPDATE), ("current", CURRENT)):
+            if status == old_status:
+                stats[name] = max(0, stats.get(name, 0) - 1)
+            if status == new_status:
+                stats[name] = stats.get(name, 0) + 1
+
+    def _flush_folder_updates(self, force: bool = False) -> bool:
+        """Coalesce folder-row, filter and stats refreshes to ~4 per second."""
+        now = time.monotonic()
+        if not force and now - self._folder_refresh_at < 0.25:
+            return False
+        self._folder_refresh_at = now
+        for key in tuple(self._dirty_folders):
+            self._display_folder_status(key)
+        self._dirty_folders.clear()
+        self._apply_change_filter()
+        self._refresh_stats()
+        self._stats_at = now
+        return True
+
     def _clear_urls_pending(self, urls) -> None:  # noqa: ANN001
         cleared: list[str] = []
         finished: set[str] = set()
@@ -601,15 +675,18 @@ class TreeModelMixin:
         if not cleared:
             return
         for url in cleared:
+            self._account_final_file(url)
+        for key in finished:
+            for url in self._files_under_key(key):
+                self._account_final_file(url)
+        for url in cleared:
             self._display_file_status(url)
-        self._rebuild_folder_summaries()
         for key in finished:
             self._display_folder_status(key)
             for url in self._files_under_key(key):
                 self._display_file_status(url)
         self._apply_restored_selection()
-        self._apply_change_filter()
-        self._refresh_stats()
+        self._flush_folder_updates()
 
     def _mark_pending_stopped(self) -> None:
         """Leave unfinished rows visibly pending after Stop."""
@@ -635,23 +712,31 @@ class TreeModelMixin:
             text = self._pending_label()
         else:
             status = self._file_update.get(url, CURRENT)
-            if status == SIZE_DIFF:
-                status = UPDATE
-            if status == CURRENT and self._file_content.get(url) == REPACKED:
-                text = CURRENT_REPACKED_LABEL
-            else:
-                text = status
+            # "None" = no change detected (repacked archives with identical
+            # content included); the internal status stays for filters and logs.
+            text = file_update_text(status)
         self.tree.set(url, "update", text)
         self.tree.set(url, "local", self._file_local_note.get(url, ""))
         local_size = self._file_local_size.get(url)
         self.tree.set(url, "local_size",
                       human_bytes(local_size) if local_size is not None else "")
+        local_date = self._file_local_date.get(url)
+        self.tree.set(url, "local_date", local_date.isoformat() if local_date else "")
 
     def _set_file_local_note(self, url: str, note: str) -> None:
+        old = self._file_local_note.get(url, "")
+        old_counted = bool(old and old != "ambiguous")
+        new_counted = bool(note and note != "ambiguous")
         if note:
             self._file_local_note[url] = note
         else:
             self._file_local_note.pop(url, None)
+        if old_counted != new_counted:
+            delta = 1 if new_counted else -1
+            for key in self._file_folders.get(url, ()):
+                self._folder_local[key] = max(
+                    0, self._folder_local.get(key, 0) + delta)
+                self._dirty_folders.add(key)
         if self.tree.exists(url):
             self.tree.set(url, "local", self._file_local_note.get(url, ""))
 
@@ -662,15 +747,18 @@ class TreeModelMixin:
         if self._folder_pending.get(key, 0) > 0:
             self.tree.set(iid, "update", self._pending_label())
             self._refresh_folder_row(key, iid)
-        elif key in self._removed_folder_keys and not self._folder_totals.get(key):
-            self.tree.set(iid, "update", REMOVED)
-            self.tree.set(iid, "status",
-                          f"{self._folder_removed.get(key, 0):,} file(s) not on server")
         else:
             self.tree.set(iid, "update", self._folder_update_text(key))
             self._refresh_folder_row(key, iid)
         self.tree.set(iid, "modified", self._folder_date_text(key))
         self.tree.set(iid, "local", self._folder_local_text(key))
+        self.tree.set(iid, "size", folder_size_text(
+            self._folder_remote_bytes.get(key, 0), self._folder_remote_unknown.get(key, 0),
+            self._folder_totals.get(key, 0), human_bytes))
+        local_bytes = self._folder_local_bytes.get(key)
+        self.tree.set(iid, "local_size", human_bytes(local_bytes) if local_bytes else "")
+        newest_local = self._folder_local_newest.get(key)
+        self.tree.set(iid, "local_date", newest_local.isoformat() if newest_local else "")
 
     def _folder_local_text(self, key: str) -> str:
         total = self._folder_totals.get(key, 0)
@@ -684,7 +772,6 @@ class TreeModelMixin:
         self._iids_by_basename.clear()
         self._folders.clear()
         self._removed_files.clear()
-        self._removed_folder_keys.clear()
         self._folder_totals.clear()
         self._folder_done.clear()
         self._folder_dates.clear()
@@ -702,8 +789,15 @@ class TreeModelMixin:
         self._file_remote_date.clear()
         self._file_remote_size.clear()
         self._file_local_path.clear()
+        self._file_local_size.clear()
+        self._file_local_date.clear()
         self._file_local_note.clear()
         self._file_pending.clear()
+        self._file_counted.clear()
+        self._dirty_folders.clear()
+        self._folder_refresh_at = 0.0
+        self._stats_at = 0.0
+        self._filter_was_active = False
         self._pending_stopped = False
         self._file_content.clear()
         self._repacked_paths.clear()
@@ -734,7 +828,7 @@ class TreeModelMixin:
                 keys.append(key)
                 node = self._folders.get(key)
                 if node is None:
-                    queue_insert(parent, key, part, ("",) * 7, (FOLDER,))
+                    queue_insert(parent, key, part, ("",) * len(TREE_COLUMNS), (FOLDER,))
                     self._folders[key] = key
                     node = key
                 parent = node
@@ -745,6 +839,7 @@ class TreeModelMixin:
             status_text = (("Pending" if is_selected else "Not selected")
                            if selectable else label)
             modified = row.remote_date.isoformat() if row.remote_date else ""
+            local_date_text = row.local_date.isoformat() if row.local_date else ""
             local = row.local_note
             if row.remote_size is not None:
                 size_text = human_bytes(row.remote_size)
@@ -754,8 +849,8 @@ class TreeModelMixin:
             local_path_text = str(row.local_path) if row.local_path is not None else ""
             queue_insert(parent, url, parts[-1],
                          (CHECKED if is_selected else UNCHECKED, size_text,
-                          modified, local, row.tags, update, status_text,
-                          local_size_text, local_path_text),
+                          local_size_text, modified, local_date_text, local,
+                          row.tags, update, status_text, local_path_text),
                          (tag,))
             self._iid_by_name[relative] = url
             self._iids_by_basename.setdefault(parts[-1], []).append(url)
@@ -766,6 +861,7 @@ class TreeModelMixin:
             self._file_remote_date[url] = row.remote_date
             self._file_remote_size[url] = row.remote_size
             self._file_local_size[url] = row.local_size
+            self._file_local_date[url] = row.local_date
             if row.local_path is not None:
                 self._file_local_path[url] = row.local_path
             self._set_file_local_note(url, row.local_note)
@@ -866,22 +962,11 @@ class TreeModelMixin:
         return newest.isoformat() if newest else ""
 
     def _folder_update_text(self, key: str) -> str:
-        new = self._folder_new.get(key, 0)
-        updates = self._folder_updates.get(key, 0)
-        sizes = self._folder_sizes.get(key, 0)
-        removed = getattr(self, "_folder_removed", {}).get(key, 0)
-        parts = []
-        if new:
-            parts.append(f"{new} new")
-        if updates:
-            parts.append(f"{updates} upd")
-        if sizes:
-            parts.append(f"{sizes} size")
-        if removed:
-            parts.append(f"{removed} removed")
-        if parts:
-            return ", ".join(parts)
-        return CURRENT if self._folder_totals.get(key, 0) else ""
+        """``12 upd, 3 new, 5 to delete`` / ``None`` (see common.folder_update_text)."""
+        updates = self._folder_updates.get(key, 0) + self._folder_sizes.get(key, 0)
+        return folder_update_text(updates, self._folder_new.get(key, 0),
+                                  getattr(self, "_folder_removed", {}).get(key, 0),
+                                  self._folder_totals.get(key, 0))
 
     def _refresh_folder_row(self, key: str, iid: str) -> None:
         total = self._folder_totals.get(key, 0)
@@ -922,10 +1007,17 @@ class TreeModelMixin:
         if self._run_manifest is not None:
             target = self._file_local_path.get(url)
             self._run_manifest.add(url, status, str(target) if target else "", size)
+        if status in ("downloaded", "resumed", "complete", "skipped"):
+            self._run_completed.add(url)
         if self.tree.exists(url):
             tag = "done" if status in ("downloaded", "resumed", "complete") else "skipped"
             self.tree.item(url, tags=(tag,))
-            self.tree.set(url, "status", f"\u2713 {status.capitalize()}")
+            label = (f"\u2713 {status.capitalize()}" if tag == "done"
+                     else "Skipped (already here)")
+            self.tree.set(url, "status", label)
+            # Replace the live "done/total" text with the exact remote size.
+            remote = self._file_remote_size.get(url)
+            self.tree.set(url, "size", human_bytes(remote if remote is not None else size))
         if status in ("downloaded", "resumed"):
             self.stats["done"] += 1
             if self._run_site_id:
@@ -980,6 +1072,48 @@ class TreeModelMixin:
         self._speeds.pop(name, None)
         self._live_done.pop(name, None)
         self._update_speed_label()
+
+    def _apply_post_run(self, result) -> None:  # noqa: ANN001
+        """Show the files as they are on disk after a run (GUI thread).
+
+        Every row of the run takes the status the refresh decided. A file that
+        was reported finished but is not the expected size becomes a failed,
+        retryable row. Rows that are now Current drop out of the list when
+        "Only changes" is on. Counts are rebuilt once for the whole batch.
+        """
+        incomplete = 0
+        for url, row in result.rows.items():
+            if url not in self._file_update and not self.tree.exists(url):
+                continue
+            self._file_update[url] = row.status
+            self._file_local_size[url] = row.local_size
+            self._file_local_date[url] = row.local_date
+            if row.local_path is not None:
+                self._file_local_path[url] = Path(row.local_path)
+            remote = self._file_remote_size.get(url)
+            if self.tree.exists(url):
+                self.tree.set(url, "size", human_bytes(remote) if remote is not None else "")
+            if row.incomplete:
+                incomplete += 1
+                self.failed_urls.add(url)
+                self.failures[url] = row.reason or "incomplete download"
+                if self.tree.exists(url):
+                    self.tree.item(url, tags=("failed",))
+                    self.tree.set(url, "status", "✗ Incomplete")
+            elif row.status == CURRENT:
+                self.failed_urls.discard(url)
+                self.failures.pop(url, None)
+                self._set_file_selected(url, False)
+        self._rebuild_folder_summaries()
+        for url in result.rows:
+            if url in self._file_update:
+                self._display_file_status(url)
+        self._apply_change_filter(force=True)
+        self._refresh_stats()
+        self._sync_failure_buttons()
+        if incomplete:
+            self._append(f"{incomplete:,} file(s) are not complete on disk; "
+                         "they are listed as Incomplete and can be retried.")
 
     def _find_iid(self, display_name: str) -> str | None:
         iid = self._iid_by_name.get(display_name)
@@ -1048,6 +1182,7 @@ class TreeModelMixin:
                         self._folder_dates[key] = remote_date
 
         self.remote_stats = stats
+        self._compute_folder_aggregates()
         self._folder_removed = {}
         for removed_iid in self._removed_files:
             if not self.tree.exists(removed_iid):
@@ -1059,6 +1194,39 @@ class TreeModelMixin:
                 node = self.tree.parent(node)
         for key in self._folders:
             self._display_folder_status(key)
+        self._file_counted = {url for url in self._iid_by_name.values()
+                              if not self._is_url_pending(url)}
+        self._dirty_folders.clear()
+
+    def _compute_folder_aggregates(self) -> None:
+        """Remote/local folder sizes and local dates from the file rows below each folder.
+
+        Remote size: sum of the known remote sizes; folders with unknown sizes
+        show ``~`` (see common.folder_size_text). Local size: sum of the matched
+        local files. Local date: newest matched local file (a folder's own mtime
+        is not read on the UI thread).
+        """
+        self._folder_remote_bytes = {}
+        self._folder_remote_unknown = {}
+        self._folder_local_bytes = {}
+        self._folder_local_newest = {}
+        for url in self._iid_by_name.values():
+            remote_size = self._file_remote_size.get(url)
+            local_size = self._file_local_size.get(url)
+            local_date = self._file_local_date.get(url)
+            for key in self._file_folders.get(url, ()):
+                if remote_size is None:
+                    self._folder_remote_unknown[key] = self._folder_remote_unknown.get(key, 0) + 1
+                else:
+                    self._folder_remote_bytes[key] = (
+                        self._folder_remote_bytes.get(key, 0) + remote_size)
+                if local_size is not None:
+                    self._folder_local_bytes[key] = (
+                        self._folder_local_bytes.get(key, 0) + local_size)
+                if local_date is not None:
+                    newest = self._folder_local_newest.get(key)
+                    if newest is None or local_date > newest:
+                        self._folder_local_newest[key] = local_date
 
     def _on_tree_space(self, _event: tk.Event | None = None) -> str:
         iid = self.tree.focus()

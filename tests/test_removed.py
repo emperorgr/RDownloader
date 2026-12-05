@@ -1,4 +1,4 @@
-"""Removed-on-server detection, move/delete helpers and the compare CSV writer."""
+"""Files to delete: scope of the check, move/delete helpers, sample text and the CSV writer."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from rdownloader.removed import (REMOVED_FOLDER, delete_removed, find_removed,
                                  move_removed, needs_second_confirmation,
-                                 totals, write_report)
+                                 sample_paths, scope_folders, totals, write_report)
 from rdownloader.util import REMOVED
 
 
@@ -19,13 +19,32 @@ def _touch(path: Path, data: bytes = b"x") -> Path:
     return path
 
 
+class ScopeFoldersTests(unittest.TestCase):
+    def test_scope_is_base_plus_ancestors_of_scanned_folders_only(self) -> None:
+        base = Path("/out")
+        scope = scope_folders(base, [("32x",), ("32x", "deep"), ()])
+        self.assertEqual(scope, [base, base / "32x", base / "32x" / "deep"])
+
+    def test_no_scanned_files_means_no_scope_at_all(self) -> None:
+        # Without a scanned remote file nothing may be checked, not even the base.
+        self.assertEqual(scope_folders(Path("/out"), []), [])
+
+    def test_only_the_loaded_folder_and_its_subfolders_are_in_scope(self) -> None:
+        # Loading just coleco makes coleco the scan base: its local folder is the
+        # only scanned folder, and its parent (the compare root) never is.
+        loaded = Path("/out/coleco")
+        self.assertEqual(scope_folders(loaded, [(), ()]), [loaded])
+        self.assertEqual(scope_folders(loaded, [("deep",)]),
+                         [loaded, loaded / "deep"])
+
+
 class FindRemovedTests(unittest.TestCase):
     def test_unmatched_local_file_is_reported_with_size_and_relative_path(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             kept = _touch(root / "32x" / "kept.7z", b"12345")
             gone = _touch(root / "32x" / "gone.7z", b"1234567")
-            found = find_removed(root, root, [kept])
+            found = find_removed(root, [root / "32x"], [kept])
             self.assertEqual([item.path for item in found], [gone])
             self.assertEqual(found[0].size, 7)
             self.assertEqual(found[0].relative, "32x/gone.7z")
@@ -36,24 +55,42 @@ class FindRemovedTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             elsewhere = _touch(root / "Other" / "a.7z")
-            self.assertEqual(find_removed(root, root, [elsewhere]), [])
+            self.assertEqual(find_removed(root, [root / "Other"], [elsewhere]), [])
 
     def test_extension_filter_limits_what_is_reported(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             _touch(root / "a.7z")
             _touch(root / "notes.txt")
-            found = find_removed(root, root, [],
+            found = find_removed(root, [root], [],
                                  accept=lambda name: name.lower().endswith(".7z"))
             self.assertEqual([item.path.name for item in found], ["a.7z"])
 
-    def test_scoped_subtree_ignores_files_outside_it(self) -> None:
+    def test_local_only_folder_such_as_extra_is_never_listed(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            inside = _touch(root / "32x" / "inside.7z")
-            _touch(root / "Misc" / "outside.7z")
-            found = find_removed(root, root / "32x", [])
-            self.assertEqual([item.path for item in found], [inside])
+            _touch(root / "_Extra" / "manual.7z")
+            scanned = _touch(root / "32x" / "gone.7z")
+            found = find_removed(root, scope_folders(root, [("32x",)]), [])
+            self.assertEqual([item.path for item in found], [scanned])
+            self.assertFalse(any("_Extra" in item.relative for item in found))
+
+    def test_nested_folder_inside_a_scanned_folder_is_not_entered(self) -> None:
+        # FBNeo/ exists locally inside 32x/ but has no remote counterpart, so its
+        # files are not flagged even though 32x/ itself is scanned.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _touch(root / "32x" / "FBNeo" / "nested.7z")
+            direct = _touch(root / "32x" / "direct.7z")
+            found = find_removed(root, scope_folders(root, [("32x",)]), [])
+            self.assertEqual([item.path for item in found], [direct])
+
+    def test_scanned_subfolder_is_checked_when_it_is_in_scope(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deep = _touch(root / "32x" / "deep" / "old.7z")
+            found = find_removed(root, scope_folders(root, [("32x", "deep")]), [])
+            self.assertEqual([item.path for item in found], [deep])
 
     def test_sidecars_partials_cookies_and_hidden_files_are_never_reported(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -62,20 +99,17 @@ class FindRemovedTests(unittest.TestCase):
                          "game.7z.rdpart", "game.7z.rdpart.json",
                          "retroroms-cookies.txt", ".hidden.7z"):
                 _touch(root / name)
-            self.assertEqual(find_removed(root, root, []), [])
+            self.assertEqual(find_removed(root, [root], []), [])
 
-    def test_removed_folder_and_hidden_folders_are_not_entered(self) -> None:
+    def test_removed_folder_is_never_checked(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             _touch(root / REMOVED_FOLDER / "old.7z")
-            _touch(root / ".rdownloader_runs" / "run.7z")
-            real = _touch(root / "32x" / "real.7z")
-            self.assertEqual([item.path for item in find_removed(root, root, [])],
-                             [real])
+            self.assertEqual(find_removed(root, [root / REMOVED_FOLDER], []), [])
 
-    def test_missing_subtree_returns_empty_list(self) -> None:
+    def test_missing_folder_returns_empty_list(self) -> None:
         with TemporaryDirectory() as tmp:
-            self.assertEqual(find_removed(Path(tmp), Path(tmp) / "nope", []), [])
+            self.assertEqual(find_removed(Path(tmp), [Path(tmp) / "nope"], []), [])
 
     def test_status_constant_is_the_documented_text(self) -> None:
         self.assertEqual(REMOVED, "Removed")
@@ -86,7 +120,7 @@ class MoveAndDeleteTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = _touch(root / "32x" / "gone.7z", b"abc")
-            files = find_removed(root, root, [])
+            files = find_removed(root, [root / "32x"], [])
             messages: list[str] = []
             outcomes = move_removed(files, root, log=messages.append)
             target = root / REMOVED_FOLDER / "32x" / "gone.7z"
@@ -101,7 +135,7 @@ class MoveAndDeleteTests(unittest.TestCase):
             root = Path(tmp)
             source = _touch(root / "a.7z", b"new")
             existing = _touch(root / REMOVED_FOLDER / "a.7z", b"old")
-            outcomes = move_removed(find_removed(root, root, []), root)
+            outcomes = move_removed(find_removed(root, [root], []), root)
             self.assertFalse(outcomes[0].done)
             self.assertEqual(existing.read_bytes(), b"old")
             self.assertEqual(source.read_bytes(), b"new")
@@ -112,7 +146,7 @@ class MoveAndDeleteTests(unittest.TestCase):
             first = _touch(root / "a.7z")
             second = _touch(root / "b.7z")
             messages: list[str] = []
-            outcomes = delete_removed(find_removed(root, root, []), log=messages.append)
+            outcomes = delete_removed(find_removed(root, [root], []), log=messages.append)
             self.assertTrue(all(outcome.done for outcome in outcomes))
             self.assertFalse(first.exists() or second.exists())
             self.assertEqual(len(messages), 2)
@@ -121,7 +155,7 @@ class MoveAndDeleteTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             _touch(root / "late.7z")
-            item = find_removed(root, root, [])
+            item = find_removed(root, [root], [])
             (root / "late.7z").unlink()
             outcomes = delete_removed(item)
             self.assertFalse(outcomes[0].done)
@@ -132,18 +166,29 @@ class MoveAndDeleteTests(unittest.TestCase):
             root = Path(tmp)
             _touch(root / "a.7z", b"12")
             _touch(root / "b.7z", b"345")
-            self.assertEqual(totals(find_removed(root, root, [])), (2, 5))
+            self.assertEqual(totals(find_removed(root, [root], [])), (2, 5))
         self.assertFalse(needs_second_confirmation(50))
         self.assertTrue(needs_second_confirmation(51))
 
+    def test_sample_lists_at_most_the_limit_and_counts_the_rest(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(10):
+                _touch(root / f"f{index:02}.7z")
+            files = find_removed(root, [root], [])
+            text = sample_paths(files, limit=3)
+            self.assertEqual(text.count("\n"), 3)
+            self.assertIn("f00.7z", text)
+            self.assertIn("and 7 more", text)
+
 
 class SummaryTests(unittest.TestCase):
-    def test_compare_log_line_includes_removed_count(self) -> None:
+    def test_compare_log_line_counts_files_to_delete(self) -> None:
         from rdownloader.gui.app import App
         from rdownloader.util import CURRENT, NEW, UPDATE
 
         text = App._compare_summary({NEW: 1, UPDATE: 2, CURRENT: 3, REMOVED: 4}, 5)
-        self.assertEqual(text, "Compare: 1 new, 2 update, 3 current, 4 removed "
+        self.assertEqual(text, "Compare: 1 new, 2 update, 3 current, 4 to delete "
                                "(5 ignored: same size, newer server date)")
 
 

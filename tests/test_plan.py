@@ -42,7 +42,7 @@ class PlanTests(unittest.TestCase):
         plan = client.plan_download(URL, known_size=7)
 
         self.assertEqual(plan.url, URL)
-        self.assertEqual(plan.dest, Path(out.name) / "root" / "a.7z")
+        self.assertEqual(plan.dest, Path(out.name) / "a.7z")
         self.assertEqual(plan.expected_size, 7)
 
 

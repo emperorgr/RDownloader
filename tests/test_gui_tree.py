@@ -27,6 +27,9 @@ from rdownloader.gui import (
     App,
     DisplayFile,
 )
+from rdownloader.gui.common import (DEFAULT_COLUMN_WIDTHS, MAX_COLUMN_WIDTH,
+                                    MIN_COLUMN_WIDTH, MIN_FILE_WIDTH,
+                                    TREE_COLUMN_NAMES, clamp_column_width)
 from rdownloader.selection import ACTION_NEW, SelectionStore
 from rdownloader.state import STATE_FILE, GuiSettings
 
@@ -243,6 +246,7 @@ class FolderTreeTests(unittest.TestCase):
         self.assertEqual(self._menu_labels(folder_menu), [
             "Expand folder", "Select folder contents", "Deselect folder contents",
             "Compare this folder with local folder\u2026", "Check RSS for new files here",
+            "Review files to delete in this folder\u2026",
             "Select All", "Deselect All", "Select new + updates",
             "Expand All", "Collapse All", "Download Selected",
             "Download All (new + updates)", "Resume stopped download",
@@ -345,8 +349,8 @@ class FolderTreeTests(unittest.TestCase):
             "Settings\u2026", "Follow system theme",
             "Verify folder against checksums\u2026", "Open cache folder",
             "Clear scan cache", "Clear RSS cache", "Index local folder now",
-            "Export compare report\u2026",
-            "Reset daily download allowance", "Refresh server allowance",
+            "Find nested duplicate folder", "Export compare report\u2026",
+            "Reset columns", "Reset daily download allowance", "Refresh server allowance",
             "Open log file", "Open state folder", "Check for updates\u2026",
             "Shortcuts\u2026", "About RDownloader",
         ])
@@ -378,10 +382,10 @@ class FolderTreeTests(unittest.TestCase):
         self.assertEqual(self.app.tree.set(self.root_file, "local"),
                          "other folder: 32x")
         self.assertEqual(self.app.tree.set(self.aburner, "update"), "New")
-        self.assertEqual(self.app.tree.set(self.deep, "update"), "Current")
+        self.assertEqual(self.app.tree.set(self.deep, "update"), "None")
         self.assertEqual(self.app.tree.set("folder:32x", "modified"), "2026-11-14")
         self.assertEqual(self.app.tree.set("folder:32x", "update"), "3 new")
-        self.assertEqual(self.app.tree.set("folder:32x/Sub", "update"), "Current")
+        self.assertEqual(self.app.tree.set("folder:32x/Sub", "update"), "None")
         self.assertEqual(self.app.tree.set("folder:32x", "local"), "2/4")
         self.assertEqual(self.app.tree.set("folder:32x/Sub", "local"), "1/1")
 
@@ -456,7 +460,7 @@ class FolderTreeTests(unittest.TestCase):
             (pending_b, "Update", None, None, 20, "b.7z", None, False, True,
              "other folder: 32x"),
         ])
-        self.assertEqual(self.app.tree.set("folder:32x", "update"), "1 new, 1 upd")
+        self.assertEqual(self.app.tree.set("folder:32x", "update"), "1 upd, 1 new")
         self.assertEqual(self.app.tree.set(pending_a, "update"), "New")
         self.assertEqual(self.app.tree.set(pending_b, "update"), "Update")
         self.assertEqual(self.app.tree.set("folder:32x", "local"), "2/2")
@@ -523,7 +527,7 @@ class FolderTreeTests(unittest.TestCase):
         self.app._apply_comparison(payload, notify=False)
 
         self.assertIn("Compared 4 file(s)", self.app.status_label["text"])
-        self.assertEqual(self.app.tree.set(self.deep, "update"), "Current")
+        self.assertEqual(self.app.tree.set(self.deep, "update"), "None")
         self.assertEqual(self.app.tree.set(self.aburner, "update"), "New")
 
     def test_download_updates_uses_compared_paths(self) -> None:
@@ -561,7 +565,7 @@ class FolderTreeTests(unittest.TestCase):
 
             def download_file(self, url, stop_check=None,  # noqa: ANN001
                               overwrite=False, target_override=None,
-                              known_size=None):
+                              known_size=None, foreign_folders=None):
                 return DownloadResult(fake_path, "downloaded")
 
         opts = self.app._opts()
@@ -684,12 +688,42 @@ class FolderTreeTests(unittest.TestCase):
     def test_file_column_width_is_persistent(self) -> None:
         self.assertTrue(bool(self.app.tree.column("#0", "stretch")))
         self.assertFalse(bool(self.app.tree.column("status", "stretch")))
-        self.assertGreaterEqual(int(float(self.app.tree.column("#0", "minwidth"))), 250)
-        status_width = int(float(self.app.tree.column("status", "width")))
-        self.assertTrue(160 <= status_width <= 220)
-        self.assertGreaterEqual(int(float(self.app.tree.column("update", "width"))), 220)
+        self.assertEqual(int(float(self.app.tree.column("#0", "minwidth"))), MIN_FILE_WIDTH)
+        self.assertGreaterEqual(int(float(self.app.tree.column("update", "width"))), 200)
         self.app.tree.column("#0", width=400)
         self.assertEqual(int(float(self.app.tree.column("#0", "width"))), 400)
+
+    def test_every_column_is_resizable_with_a_small_minimum(self) -> None:
+        for column in TREE_COLUMN_NAMES:
+            minwidth = int(float(self.app.tree.column(column, "minwidth")))
+            self.assertLessEqual(minwidth, MIN_FILE_WIDTH, column)
+            self.app.tree.column(column, width=minwidth + 25)
+            self.assertEqual(int(float(self.app.tree.column(column, "width"))), minwidth + 25)
+
+    def test_default_columns_are_visible_except_local_path(self) -> None:
+        shown = set(self.app.tree.cget("displaycolumns"))
+        for column in ("size", "local_size", "modified", "local_date", "local", "update",
+                       "status", "sel"):
+            self.assertIn(column, shown, column)
+        self.assertNotIn("local_path", shown)
+        self.assertEqual(set(DEFAULT_COLUMN_WIDTHS), set(TREE_COLUMN_NAMES))
+
+    def test_reset_columns_restores_default_widths_and_visibility(self) -> None:
+        self.app.tree.column("update", width=500)
+        self.app._column_visible["local_date"].set(False)
+        self.app._reset_columns()
+        self.assertEqual(int(float(self.app.tree.column("update", "width"))),
+                         DEFAULT_COLUMN_WIDTHS["update"])
+        self.assertTrue(self.app._column_visible["local_date"].get())
+        self.assertIn("local_date", self.app.tree.cget("displaycolumns"))
+
+    def test_saved_widths_are_clamped_when_restored(self) -> None:
+        self.assertEqual(clamp_column_width("update", 5000), MAX_COLUMN_WIDTH)
+        self.assertEqual(clamp_column_width("sel", 3), MIN_COLUMN_WIDTH)
+        self.assertEqual(clamp_column_width("#0", 10), MIN_FILE_WIDTH)
+        self.assertEqual(clamp_column_width("size", 333), 333)
+        self.assertIsNone(clamp_column_width("nope", 100))
+        self.assertIsNone(clamp_column_width("size", "wide"))
 
     def test_compare_progress_and_results(self) -> None:
         self.app._comparing = True
@@ -777,6 +811,19 @@ class FolderTreeTests(unittest.TestCase):
         self.assertEqual(seen["extra_starts"], FULL_SITE_EXTRA_ROOTS)
         self.assertIsNotNone(seen["page_cache"])
         self.assertEqual(self.app._scan_base_url, BASE_URL)
+
+
+class SizeSortAndFormatTests(unittest.TestCase):
+    """Sorting by size reads the labels human_bytes() writes (same base)."""
+
+    def test_size_sort_key_matches_the_formatter(self) -> None:
+        from rdownloader.gui.tree_model import TreeModelMixin
+        from rdownloader.util import human_bytes
+
+        for size in (500, 1536, 907_392, 5 * 1024 * 1024):
+            self.assertAlmostEqual(TreeModelMixin._size_sort_value(human_bytes(size)),
+                                   size, delta=max(1, size // 100))
+        self.assertEqual(TreeModelMixin._size_sort_value("?"), -1.0)
 
 
 if __name__ == "__main__":

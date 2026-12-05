@@ -2,9 +2,11 @@
 
 Pure helpers used by the compare step and the GUI actions:
 
-* :func:`find_removed` lists local files under a folder that no remote file
-  was matched to. Matching itself happens in the compare step (mapped path
-  first, then name + size); this module only receives the matched paths.
+* :func:`scope_folders` gives the local folders of the scanned remote folders
+  only; :func:`find_removed` lists the local files directly inside them that no
+  remote file was matched to (never a local-only folder, never a sub-folder's
+  files). Matching itself happens in the compare step (mapped path first, then
+  name + size); this module only receives the matched paths.
 * :func:`move_removed` moves files into ``<root>\\_removed\\<same path>``
   without ever overwriting anything.
 * :func:`delete_removed` deletes files permanently. Callers must confirm first.
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import os
+import stat
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -80,39 +83,75 @@ def _skip_directory(name: str) -> bool:
     return name.startswith(".") or name.casefold() == REMOVED_FOLDER.casefold()
 
 
-def find_removed(root: Path, subtree: Path, matched: Iterable[Path],
+def scope_folders(base_dir: Path, folder_parts: Iterable[Sequence[str]]) -> list[Path]:
+    """Local folders that belong to the scanned remote folders, and no others.
+
+    *folder_parts* holds, for every scanned remote file, the folder parts of its
+    path relative to the scan base (an empty sequence for files directly in the
+    base folder). The result is *base_dir* plus each ancestor folder of those
+    files, so a folder such as ``_Extra`` or a nested ``FBNeo`` folder that no
+    scanned remote folder maps to is never part of the scope. Nothing is
+    returned when no remote file was scanned.
+    """
+    base = Path(base_dir)
+    found: dict[tuple[str, ...], Path] = {}
+    for parts in folder_parts:
+        parts = tuple(parts)
+        for depth in range(len(parts) + 1):
+            key = parts[:depth]
+            if key not in found:
+                found[key] = base.joinpath(*key)
+    return [found[key] for key in sorted(found)]
+
+
+def find_removed(root: Path, folders: Iterable[Path], matched: Iterable[Path],
                  accept: Callable[[str], bool] | None = None) -> list[RemovedFile]:
-    """Local files under *subtree* that are not in *matched*.
+    """Local files directly inside each of *folders* that are not in *matched*.
+
+    *folders* are the local folders of the scanned remote folders (see
+    :func:`scope_folders`). Each folder is listed on its own and never walked
+    recursively: a local sub-folder that has no remote counterpart is not
+    entered, so its files are never flagged. Folders named ``_removed`` and
+    hidden folders are skipped.
 
     *root* is the folder the user compares with; ``RemovedFile.relative`` is
     measured from it so the GUI and the move action agree on paths. *accept*
     is the scan's extension filter (``Options.ext_allowed``); files it rejects
-    are not reported. Directories named ``_removed`` and hidden folders are
-    never entered.
+    are not reported. *matched* is every local path any remote file was
+    matched to (also by name, in any scanned folder), so those are never
+    reported.
     """
     root = Path(root)
-    subtree = Path(subtree)
     keys = {path_key(path) for path in matched}
-    base_fs = fs_path(subtree)
-    if not os.path.isdir(base_fs):
-        return []
     found: list[RemovedFile] = []
-    for dirpath, dirnames, filenames in os.walk(base_fs):
-        dirnames[:] = [name for name in dirnames if not _skip_directory(name)]
-        rel_dir = os.path.relpath(dirpath, base_fs)
-        logical_dir = subtree if rel_dir == "." else subtree.joinpath(*rel_dir.split(os.sep))
-        for name in sorted(filenames):
+    seen: set[str] = set()
+    for folder in folders:
+        folder = Path(folder)
+        folder_key = path_key(folder)
+        if folder_key in seen or _skip_directory(folder.name):
+            continue
+        seen.add(folder_key)
+        folder_fs = fs_path(folder)
+        if not os.path.isdir(folder_fs):
+            continue
+        try:
+            names = sorted(os.listdir(folder_fs))
+        except OSError:
+            continue
+        for name in names:
             if not is_candidate_name(name):
                 continue
             if accept is not None and not accept(name):
                 continue
-            path = logical_dir / name
+            path = folder / name
             if path_key(path) in keys:
                 continue
             try:
                 info = os.stat(fs_path(path))
             except OSError:
                 continue
+            if not stat.S_ISREG(info.st_mode):
+                continue  # sub-folders and special files are never flagged
             if getattr(info, "st_file_attributes", 0) & _HIDDEN_OR_SYSTEM:
                 continue
             try:
@@ -122,6 +161,14 @@ def find_removed(root: Path, subtree: Path, matched: Iterable[Path],
             found.append(RemovedFile(path, relative, info.st_size, info.st_mtime))
     found.sort(key=lambda item: item.relative.casefold())
     return found
+
+
+def sample_paths(files: Sequence[RemovedFile], limit: int = 8) -> str:
+    """Indented sample of relative paths for the confirmation dialogs."""
+    lines = [f"  {item.relative}" for item in files[:limit]]
+    if len(files) > limit:
+        lines.append(f"  \u2026 and {len(files) - limit:,} more")
+    return "\n".join(lines)
 
 
 def totals(files: Sequence[RemovedFile]) -> tuple[int, int]:

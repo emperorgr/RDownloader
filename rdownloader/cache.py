@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -15,13 +15,26 @@ from .util import ListingEntry, parse_listing_date, write_atomic
 
 CACHE_VERSION = 3
 PAGE_CACHE_VERSION = 1
+#: Meaning of the stored ``size`` values. Version 2 caches hold byte counts from
+#: exact probes (1024-based listings). Caches without the marker were written by
+#: builds that read rounded listing sizes in decimal units; see
+#: :func:`drop_unverified_sizes`.
+SIZES_VERSION = 2
+
+
+def _optional_int(value) -> int | None:  # noqa: ANN001
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _entries_to_payload(entries: list[ListingEntry]) -> list[dict]:
     return [
         {"url": entry.url, "name": entry.name,
          "date": entry.date.isoformat() if entry.date else None,
-         "kind": entry.kind, "size": entry.size}
+         "kind": entry.kind, "size": entry.size,
+         "size_hint": entry.size_hint, "size_tolerance": entry.size_tolerance}
         for entry in entries
     ]
 
@@ -45,8 +58,26 @@ def _entries_from_payload(items) -> list[ListingEntry]:  # noqa: ANN001
             parse_listing_date(str(item.get("date") or "")),
             kind,
             size,
+            _optional_int(item.get("size_hint")),
+            _optional_int(item.get("size_tolerance")) or 0,
         ))
     return entries
+
+
+def drop_unverified_sizes(entries: list[ListingEntry]) -> list[ListingEntry]:
+    """Forget sizes that an older build may have derived from a rounded listing.
+
+    Old builds read ``886 KB`` as 886 000 bytes, ``1.1 MB`` as 1 100 000 bytes and so on,
+    which are always whole multiples of 1000. Exact byte counts are almost never
+    multiples of 1000 (about one in a thousand), so dropping them only costs one
+    more exact probe for that file. Sizes of 0 and 1000 are dropped as well (one probe).
+    """
+    result: list[ListingEntry] = []
+    for entry in entries:
+        if entry.size is not None and entry.size % 1000 == 0:
+            entry = replace(entry, size=None)
+        result.append(entry)
+    return result
 
 
 def normalize_cache_url(url: str) -> str:
@@ -88,6 +119,7 @@ class ScanCache:
             "start_url": canonical,
             "scanned_at": stamp.isoformat(timespec="seconds"),
             "complete": bool(complete),
+            "sizes_v": SIZES_VERSION,
             "files": _entries_to_payload(entries),
         }
         path = self.path_for(start_url)
@@ -116,6 +148,8 @@ class ScanCache:
         entries = _entries_from_payload(payload.get("files"))
         if not entries:
             return None
+        if payload.get("sizes_v") != SIZES_VERSION:
+            entries = drop_unverified_sizes(entries)
         try:
             scanned_at = datetime.fromisoformat(str(payload.get("scanned_at")))
         except ValueError:
@@ -195,6 +229,8 @@ class PageCache:
         if normalize_cache_url(str(payload.get("url") or "")) != canonical:
             return None
         entries = _entries_from_payload(payload.get("entries"))
+        if payload.get("sizes_v") != SIZES_VERSION:
+            entries = drop_unverified_sizes(entries)
         try:
             fetched_at = datetime.fromisoformat(str(payload.get("fetched_at")))
         except (TypeError, ValueError):
@@ -212,6 +248,7 @@ class PageCache:
             "etag": etag or "",
             "last_modified": last_modified or "",
             "fetched_at": datetime.now().isoformat(timespec="seconds"),
+            "sizes_v": SIZES_VERSION,
             "entries": _entries_to_payload(entries),
         }
         with self._lock:
@@ -250,8 +287,7 @@ def carry_over_sizes(files: list[ListingEntry],
         if entry.size is None:
             known = old.get(entry.url)
             if known is not None and known.date == entry.date:
-                entry = ListingEntry(entry.url, entry.name, entry.date, entry.kind,
-                                     known.size)
+                entry = replace(entry, size=known.size)
         result.append(entry)
     return result
 
@@ -262,7 +298,7 @@ def with_sizes(files: list[ListingEntry], sizes: dict[str, int | None]) -> list[
     for entry in files:
         fetched = sizes.get(entry.url)
         if entry.size is None and fetched is not None:
-            entry = ListingEntry(entry.url, entry.name, entry.date, entry.kind, fetched)
+            entry = replace(entry, size=fetched)
         result.append(entry)
     return result
 

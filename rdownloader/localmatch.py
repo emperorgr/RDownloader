@@ -12,7 +12,11 @@ Resolution order:
    scope folder removed (``<root>/name.7z``), for the case where the compare
    root *is* the remote folder itself.
 3. ``by-name`` - a file with the same name anywhere under the compare root.
-   Candidates are chosen in this order: same size (when the remote size is
+   Only *eligible* candidates count: a local file whose folder belongs to a
+   scanned remote folder other than the remote file's own folder (for example
+   ``nes\\x.7z`` for a remote ``spectrum/x.7z``) is never a candidate, because
+   it is the counterpart of another remote file. Among the eligible ones,
+   candidates are chosen in this order: same size (when the remote size is
    known); same parent folder name as the remote file; the only candidate.
    Several candidates that cannot be told apart are ``ambiguous``.
 
@@ -30,7 +34,8 @@ from urllib.parse import unquote, urlparse
 
 from .client import legacy_layout_path
 from .util import (LocalFileIndex, LocalStat, NameIndex, NameMatch,
-                   display_path_for)
+                   display_path_for, folder_key_parts, is_foreign_folder,
+                   remote_folder_key)
 
 HOW_MAPPED = "mapped"
 HOW_STRIPPED = "mapped-stripped"
@@ -83,18 +88,23 @@ def resolve_local_file(remote_url: str, base_url: str, compare_root: Path,
                        scope_prefix: str | None = None,
                        mapped: Path | None = None,
                        legacy_root: Path | None = None,
-                       lock: threading.Lock | None = None) -> LocalResolution:
+                       lock: threading.Lock | None = None,
+                       scanned_folders: frozenset[str] | None = None,
+                       ) -> LocalResolution:
     """Find the local file for *remote_url* under *compare_root*.
 
     *mapped* overrides the mirrored path (output-folder mode maps through the
     site's top folder). *scope_prefix* is the remote folder name the compare
     was scoped to (``"coleco"``). *legacy_root* enables the old
     ``<output>/<strip_root>/`` layout lookup. *lock* serialises access to a
-    shared *index* when called from worker threads.
+    shared *index* when called from worker threads. *scanned_folders* is
+    :func:`util.scanned_folder_keys` for the whole scan; name matches inside a
+    folder of another scanned remote folder are refused.
     """
     parts = display_path_for(remote_url, base_url).split("/")
     root = Path(compare_root)
     guard = lock if lock is not None else _NullLock()
+    own_folder = remote_folder_key(remote_url, base_url)
 
     def stat_of(path: Path) -> LocalStat | None:
         with guard:
@@ -130,6 +140,12 @@ def resolve_local_file(remote_url: str, base_url: str, compare_root: Path,
     name = _name_of(remote_url)
     with guard:
         candidates = name_index.candidates(name)
+    # A file in another scanned remote folder is that folder's counterpart,
+    # never a stand-in for this one (cross-platform folders such as nes/spectrum).
+    candidates = [item for item in candidates
+                  if not is_foreign_folder(
+                      folder_key_parts(item.path.parent, root), own_folder,
+                      scanned_folders)]
     if not candidates:
         return _NOT_FOUND
     parent = _parent_name(parts)

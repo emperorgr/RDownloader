@@ -20,12 +20,15 @@ _SIZE_RE = re.compile(r"([\d.]+)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)\b",
 _MONTHS = {name: index for index, name in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun",
      "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+# Binary (1024-based) units everywhere: human_bytes() formats with them and the
+# sites that list rounded sizes use the same base, so "886 KB" from a listing
+# and "886.25 KB" in the app describe the same file.
 _SIZE_UNITS = {
     "b": 1,
-    "kb": 1000, "kib": 1024,
-    "mb": 1000 ** 2, "mib": 1024 ** 2,
-    "gb": 1000 ** 3, "gib": 1024 ** 3,
-    "tb": 1000 ** 4, "tib": 1024 ** 4,
+    "kb": 1024, "kib": 1024,
+    "mb": 1024 ** 2, "mib": 1024 ** 2,
+    "gb": 1024 ** 3, "gib": 1024 ** 3,
+    "tb": 1024 ** 4, "tib": 1024 ** 4,
 }
 _SKIP_SCHEMES = ("javascript:", "mailto:", "data:", "tel:")
 _RATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?(?:/s|ps)?\s*$",
@@ -266,12 +269,15 @@ def _extract_table_listing(page_html: str, page_url: str) -> list[ListingEntry]:
         if urlparse(absolute).scheme not in ("http", "https") or absolute in seen:
             continue
         seen.add(absolute)
+        exact, hint, tolerance = (None, None, 0) if is_dir else parse_listed_size(row["size"])
         entries.append(ListingEntry(
             absolute,
             clean,
             parse_listing_date(row["date"]),
             "dir" if is_dir else "file",
-            None if is_dir else parse_size(row["size"]),
+            exact,
+            hint,
+            tolerance,
         ))
     return entries
 
@@ -284,7 +290,14 @@ class ListingEntry:
     name: str
     date: date | None = None
     kind: str | None = None  # "file" / "dir" when known from the markup
-    size: int | None = None  # remote byte count when it was fetched
+    size: int | None = None  # exact remote byte count (Range probe or exact listing)
+    #: Rounded size shown by the listing (e.g. "886 KB"), in bytes. A hint only:
+    #: it never proves a file is current, so ``size`` stays None until exact.
+    size_hint: int | None = None
+    #: Half of the last displayed digit, in bytes: the true size is within
+    #: ``size_hint +/- size_tolerance``.
+    size_tolerance: int = 0
+
 
 def parse_listing_date(text: str) -> date | None:
     match = _DATE_RE.search(text or "")
@@ -317,12 +330,47 @@ def parse_size(text: str) -> int | None:
         return None
 
 
+def parse_listed_size(text: str) -> tuple[int | None, int | None, int]:
+    """Split a listing's size text into ``(exact, hint, tolerance)``.
+
+    ``1,234,567 bytes`` and ``1019 B`` are exact: ``(bytes, None, 0)``.
+    A rounded value such as ``886 KB`` or ``1.1 MB`` gives ``(None, hint, tolerance)``
+    where *tolerance* is half of the last displayed digit (``886 KB`` is
+    +/-512 bytes, ``1.1 MB`` is +/-52429 bytes). Unparseable text gives ``(None, None, 0)``.
+    """
+    normalised = re.sub(r"\bbytes?\b", "B", text or "", flags=re.IGNORECASE)
+    normalised = normalised.replace(",", "")
+    match = _SIZE_RE.search(normalised)
+    if not match:
+        return None, None, 0
+    number, unit = match.group(1), match.group(2).lower()
+    multiplier = _SIZE_UNITS.get(unit)
+    if multiplier is None:
+        return None, None, 0
+    try:
+        value = float(number)
+    except ValueError:
+        return None, None, 0
+    if unit == "b":
+        return int(value), None, 0
+    decimals = len(number.split(".", 1)[1]) if "." in number else 0
+    tolerance = int(round(0.5 * 10 ** -decimals * multiplier))
+    return None, int(round(value * multiplier)), tolerance
+
+
 NEW = "New"
 UPDATE = "Update"
 SIZE_DIFF = "Size differs"
 CURRENT = "Current"
 # On disk under the compare folder but not listed by the server (never auto-acted on).
 REMOVED = "Removed"
+
+
+def _folder_key(folder: Path) -> str:
+    """Comparable text for a folder path (case-folded on Windows, without the
+    extended-length prefix)."""
+    text = os.path.normcase(os.path.normpath(str(folder)))
+    return text.removeprefix("\\\\?\\")
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +459,25 @@ class NameIndex:
         key = LocalFileIndex._name_key(Path(path).name)
         self._by_name.setdefault(key, []).append(NameMatch(Path(path), stat))
 
+    def replace_directories(self, listings: dict[Path, dict[str, LocalStat]]) -> None:
+        """Swap the files of the given folders for freshly listed ones.
+
+        Only entries whose folder is in *listings* change; every other folder
+        keeps its entries. Used after a download run so compares see the new
+        sizes without a full rebuild.
+        """
+        wanted = {_folder_key(folder) for folder in listings}
+        for key in list(self._by_name):
+            kept = [item for item in self._by_name[key]
+                    if _folder_key(item.path.parent) not in wanted]
+            if kept:
+                self._by_name[key] = kept
+            else:
+                del self._by_name[key]
+        for folder, files in listings.items():
+            for name, stat in files.items():
+                self.add_file(Path(folder) / name, stat)
+
     def entries(self) -> list[NameMatch]:
         """Every indexed file (used to persist the index)."""
         return [item for items in self._by_name.values() for item in items]
@@ -497,7 +564,7 @@ def compare_dates(remote: date | None, local_path: Path,
 
 def path_in(root: Path, file_url: str, base_url: str) -> Path:
     """Map a remote file below *base_url* into *root* mirroring the tree."""
-    return Path(root, *_relative_parts(file_url, base_url))
+    return Path(root) / local_path_for(file_url, base_url)
 
 
 def extract_listing(page_html: str, page_url: str) -> list[ListingEntry]:
@@ -526,9 +593,10 @@ def extract_listing(page_html: str, page_url: str) -> list[ListingEntry]:
             seen.add(absolute)
             name = row["name"].strip() or unquote(os.path.basename(urlparse(absolute).path))
             kind = "file" if row.get("meta_seen") == "1" else "dir"
-            size = parse_size(row["meta"]) if kind == "file" else None
+            exact, hint, tolerance = (parse_listed_size(row["meta"]) if kind == "file"
+                                      else (None, None, 0))
             entries.append(ListingEntry(absolute, name, parse_listing_date(row["meta"]),
-                                        kind, size))
+                                        kind, exact, hint, tolerance))
         return entries
 
     return [ListingEntry(url, unquote(os.path.basename(urlparse(url).path)))
@@ -611,25 +679,139 @@ def _relative_parts(file_url: str, base_url: str) -> list[str]:
     return parts
 
 
+def base_folder_name(base_url: str) -> str:
+    """Name of the last folder in *base_url* (``FBNeo`` for ``.../FBNeo``)."""
+    path = urlparse(base_url or "").path.rstrip("/")
+    if not path:
+        return ""
+    return sanitize_filename(unquote(os.path.basename(path)))
+
+
 def local_path_for(file_url: str, base_url: str) -> Path:
-    """On-disk path (relative to the output folder) mirroring the site tree."""
+    """Path of a remote file relative to the chosen output folder.
+
+    The path is taken relative to *base_url*, so the base folder's own name
+    (``FBNeo`` for ``https://.../Arcade/FBNeo``) is **never** re-created inside
+    the output folder. RetroRoms' ``downloads/`` prefix is still stripped by
+    :func:`_relative_parts`.
+    """
     file_path = urlparse(file_url).path
     base_path = urlparse(base_url).path.rstrip("/")
 
     if file_path.startswith(base_path + "/"):
-        parts = _relative_parts(file_url, base_url)
-        if base_path:
-            root_name = sanitize_filename(unquote(os.path.basename(base_path))
-                                          or "downloads")
-            strip = _site_strip_root(file_url)
-            if strip and root_name.casefold() == strip.casefold():
-                return Path(*parts)
-            return Path(root_name, *parts)
-        # A site-root scan already contains the top-level folders; adding a
-        # synthetic root here would duplicate names such as ``downloads/``.
-        return Path(*parts)
+        return Path(*_relative_parts(file_url, base_url))
     # The URL *is* the file (single-file download) or lives elsewhere.
     return Path(sanitize_filename(unquote(os.path.basename(file_path))))
+
+
+def folder_key_parts(folder: Path, root: Path | None = None) -> tuple[str, ...]:
+    """Case-folded folder components of *folder*, relative to *root* if inside it."""
+    folder = Path(folder)
+    if root is not None:
+        try:
+            folder = folder.relative_to(Path(root))
+        except ValueError:
+            pass
+    return tuple(part.casefold() for part in folder.parts if part not in ("", "."))
+
+
+def remote_folder_key(file_url: str, base_url: str) -> str:
+    """Case-folded remote folder of *file_url* relative to *base_url* ("" = base)."""
+    parts = display_path_for(file_url, base_url).split("/")
+    return "/".join(part.casefold() for part in parts[:-1] if part)
+
+
+def scanned_folder_keys(file_urls, base_url: str) -> frozenset[str]:
+    """Every remote folder (and its parents) that the scan contains files in.
+
+    ``""`` stands for the base folder and is included only when the scan has
+    files directly inside it.
+    """
+    keys: set[str] = set()
+    for file_url in file_urls:
+        parts = [part.casefold() for part in
+                 display_path_for(file_url, base_url).split("/")[:-1] if part]
+        if not parts:
+            keys.add("")
+        for count in range(1, len(parts) + 1):
+            keys.add("/".join(parts[:count]))
+    return frozenset(keys)
+
+
+def is_foreign_folder(folder_parts: tuple[str, ...], own_key: str,
+                      scanned: frozenset[str] | None) -> bool:
+    """True when a local folder belongs to a scanned remote folder other than *own_key*.
+
+    *folder_parts* are the local folder's components (see :func:`folder_key_parts`).
+    A local folder equal to *own_key* is never foreign. Otherwise the folder is
+    foreign when one of its trailing components sequences equals a scanned
+    remote folder that is not *own_key*, so ``<root>/nes`` is foreign for a
+    ``spectrum`` file and ``<root>/_Extra`` (not a remote folder) is not.
+    """
+    if not scanned:
+        return False
+    if "/".join(folder_parts) == own_key:
+        return False
+    if not folder_parts:
+        return "" in scanned
+    for start in range(len(folder_parts)):
+        suffix = "/".join(folder_parts[start:])
+        if suffix in scanned and suffix != own_key:
+            return True
+    return False
+
+
+def path_key(path: Path | str) -> str:
+    """Comparable text for a file path (case-folded on Windows)."""
+    return _folder_key(Path(path))
+
+
+def download_target(output: Path, file_url: str, base_url: str, *,
+                    target_override: Path | None = None,
+                    matched_path: Path | None = None,
+                    prefer_matched: bool = False,
+                    foreign_folders: frozenset[str] | None = None
+                    ) -> tuple[Path, str | None]:
+    """Resolve the final local path for one download.
+
+    Existing files (an Update or a hand-ticked Current row) keep the path they
+    were matched at when *prefer_matched* is true; everything else goes to
+    ``<output>/<path relative to base_url>``. A target that would re-create the
+    URL base folder inside *output* is corrected and a warning is returned.
+    A target inside a folder that belongs to another scanned remote folder
+    (*foreign_folders*) is replaced by the mapped path, with a warning.
+    """
+    expected = local_path_for(file_url, base_url)
+    candidate: Path | None = None
+    if prefer_matched and matched_path is not None:
+        candidate = Path(matched_path)
+    elif target_override is not None:
+        candidate = Path(target_override)
+    if candidate is None:
+        candidate = Path(output) / expected
+
+    if foreign_folders and Path(candidate) != Path(output) / expected:
+        own_key = "/".join(part.casefold() for part in expected.parent.parts)
+        folder = folder_key_parts(Path(candidate).parent, Path(output))
+        if is_foreign_folder(folder, own_key, foreign_folders):
+            corrected = Path(output) / expected
+            return corrected, (f"target '{Path(candidate)}' lies in another scanned "
+                               f"remote folder; using '{corrected}' instead")
+
+    name = base_folder_name(base_url)
+    if name:
+        try:
+            relative = Path(candidate).relative_to(Path(output))
+        except ValueError:
+            relative = None
+        if (relative is not None and relative.parts
+                and relative.parts[0].casefold() == name.casefold()
+                and (not expected.parts
+                     or expected.parts[0].casefold() != name.casefold())):
+            corrected = Path(output) / expected
+            return corrected, (f"target would create '{Path(output) / name}' inside "
+                               f"the output folder; using '{corrected}' instead")
+    return Path(candidate), None
 
 
 def display_path_for(file_url: str, base_url: str) -> str:

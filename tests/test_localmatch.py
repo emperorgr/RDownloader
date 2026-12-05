@@ -139,7 +139,7 @@ class ResolverTests(unittest.TestCase):
             if res.path is not None:
                 keep.append(res.path)
             keep.extend(res.candidates)
-        removed = find_removed(self.root, self.root / "coleco", keep)
+        removed = find_removed(self.root, [self.root / "coleco"], keep)
         names = [item.path.name for item in removed]
         self.assertEqual(names, ["orphan.7z"])
         self.assertIn(orphan, [item.path for item in removed])

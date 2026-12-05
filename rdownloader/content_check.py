@@ -15,6 +15,7 @@ thread and applies the batches it reports on the GUI thread.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,16 +130,20 @@ def run_content_check(client, cache: SignatureCache,  # noqa: ANN001
                       on_outcomes: Callable[[list[tuple[str, str]]], None] | None = None,
                       on_progress: Callable[[int, int, int], None] | None = None,
                       stop_check: Callable[[], bool] | None = None,
-                      batch: int = 20) -> CheckTotals:
+                      batch: int = 20,
+                      progress_interval: float = 0.2) -> CheckTotals:
     """Compare every candidate, reporting outcomes in batches.
 
-    *on_progress* receives ``(done, total, repacked_so_far)``. Stop is checked
-    between archives: the archive in progress finishes, then the loop ends.
-    The cache is flushed before returning.
+    *on_progress* receives ``(done, total, repacked_so_far)`` at most every
+    *progress_interval* seconds (and once at the end), so a fast checker does
+    not flood the GUI event queue. Stop is checked between archives: the
+    archive in progress finishes, then the loop ends. The cache is flushed
+    before returning.
     """
     items = list(candidates)
     totals = CheckTotals()
     pending: list[tuple[str, str]] = []
+    last_progress = 0.0
     try:
         for index, candidate in enumerate(items, start=1):
             if stop_check is not None and stop_check():
@@ -156,7 +161,10 @@ def run_content_check(client, cache: SignatureCache,  # noqa: ANN001
                     on_outcomes(list(pending))
                 pending.clear()
             if on_progress is not None:
-                on_progress(index, len(items), totals.identical)
+                now = time.monotonic()
+                if index == len(items) or now - last_progress >= progress_interval:
+                    on_progress(index, len(items), totals.identical)
+                    last_progress = now
         if pending and on_outcomes is not None:
             on_outcomes(list(pending))
     finally:

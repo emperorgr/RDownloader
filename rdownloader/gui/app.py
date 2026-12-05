@@ -26,6 +26,7 @@ from ..cache import PageCache, ScanCache, SizeCheckpoint, carry_over_sizes
 from ..content_check import (CURRENT_REPACKED_LABEL, REPACKED,
                              UPDATE_CHANGED_LABEL, apply_outcomes,
                              candidates_for, check_update, run_content_check)
+from ..duplicates import find_nested_folder, merge_into_parent, scan_folder
 from ..checksum import ChecksumError, ChecksumIndex, VerifyResult, verify_tree
 from ..feed import FeedCache, matches_item, parse_feed
 from ..client import DownloadStopped, RDownloaderClient
@@ -46,18 +47,20 @@ from ..naming import format_tags
 from ..sites import DEFAULT_SITE, SITES, normalize_start_url, site_by_id, site_for_url
 from ..paths import cache_dir as default_cache_dir, state_dir
 from ..resume import clear_queue, load_queue, save_queue
+from ..post_run import RunFile, refresh_run_files
 from ..runlog import RunManifest
 from ..state import (STATE_FILE, DoneRegistry, GuiSettings, setting_enabled,
                      valid_window_geometry)
 from ..theme import (apply_density, apply_dpi_scaling, apply_font_scale,
                      apply_theme, enable_high_dpi, font_sizes, palette,
                      system_theme)
-from ..local_index import (IndexOutcome, IndexRunner, build_name_index,
-                           format_index_status, format_progress_line,
-                           index_cache_path, read_cache_summary)
+from ..local_index import (IndexOutcome, IndexRunner, IndexSummary,
+                           build_name_index, format_index_status,
+                           format_progress_line, index_cache_path,
+                           read_cache_summary)
 from ..removed import (REMOVED_FOLDER, RemovedFile, delete_removed, find_removed,
-                       move_removed, needs_second_confirmation, path_key, totals,
-                       write_report)
+                       move_removed, needs_second_confirmation, path_key, sample_paths,
+                       scope_folders, totals, write_report)
 from ..progress import ProgressEstimator, estimate_total_bytes
 from ..selection import (ACTION_ALL, ACTION_NEW, ACTION_UPDATES, SELECTION_FILE,
                          SelectionStore, is_downloadable, restore_selection,
@@ -75,10 +78,12 @@ from ..util import (
     LocalStat,
     NameIndex,
     app_dir,
+    base_folder_name,
     clean_url,
     compare_file,
     compare_stat,
     display_path_for,
+    download_target,
     fs_path,
     ignored_date_change,
     format_eta,
@@ -87,6 +92,8 @@ from ..util import (
     local_path_for,
     normalize_user_path,
     path_in,
+    path_key,
+    scanned_folder_keys,
 )
 from .common import *  # noqa: F401,F403
 from .dialogs import DialogMixin
@@ -154,6 +161,11 @@ class App(TreeModelMixin, DialogMixin):
         self._folder_selected: dict[str, int] = {}
         self._folder_pending: dict[str, int] = {}      # folder key -> files not verified yet
         self._folder_local: dict[str, int] = {}        # folder key -> files with a local match
+        self._folder_remote_bytes: dict[str, int] = {}      # folder -> known remote bytes
+        self._folder_remote_unknown: dict[str, int] = {}    # folder -> files with unknown size
+        self._folder_local_bytes: dict[str, int] = {}       # folder -> matched local bytes
+        self._folder_local_newest: dict[str, date] = {}     # folder -> newest matched local date
+        self._folder_removed: dict[str, int] = {}           # folder -> files to delete below it
         self._folder_files: dict[str, list[str]] = {}  # folder key -> descendant file URLs
         self._file_folders: dict[str, list[str]] = {}  # file URL -> ancestor keys
         self._file_update: dict[str, str] = {}        # file URL -> comparison status
@@ -162,6 +174,11 @@ class App(TreeModelMixin, DialogMixin):
         self._file_local_path: dict[str, Path] = {}
         self._file_local_note: dict[str, str] = {}    # URL -> "same path" / "other folder: ..."
         self._file_pending: set[str] = set()           # URLs still being verified
+        self._file_counted: set[str] = set()           # URLs already in folder/global counts
+        self._dirty_folders: set[str] = set()          # folder keys whose row needs a refresh
+        self._folder_refresh_at = 0.0                  # last coalesced folder refresh
+        self._stats_at = 0.0                           # last stats-bar refresh
+        self._filter_was_active = False                # only-changes filter was applied
         self._pending_stopped = False                  # a stopped check left pending rows
         self._file_content: dict[str, str] = {}       # URL -> detail ("repacked")
         self._repacked_paths: set[str] = set()        # local paths flipped by the content check
@@ -185,6 +202,16 @@ class App(TreeModelMixin, DialogMixin):
         self.failures: dict[str, str] = {}
         self._run_overwrite: set[str] = set()
         self._run_targets: dict[str, Path | None] = {}
+        #: Where each file of the current run was really written (set by workers).
+        self._run_written: dict[str, str] = {}
+        #: URLs whose target conflicts with another file; dropped from the run.
+        self._target_conflicts: set[str] = set()
+        #: Where each file of the current run was supposed to go (the mapping rule).
+        self._run_expected: dict[str, Path | None] = {}
+        #: Every remote folder of the last scan (see util.scanned_folder_keys).
+        self._scanned_folder_keys: frozenset[str] = frozenset()
+        self._run_urls: list[str] = []            # every file of the current run
+        self._run_completed: set[str] = set()     # reported finished by the client
         self.cancelled: set[str] = set()
         self.theme_name = "light"
         self.cache_dir = default_cache_dir()
@@ -193,7 +220,6 @@ class App(TreeModelMixin, DialogMixin):
         self.page_cache = PageCache(self.cache_dir / "pages")
         self.feed_cache = FeedCache(self.cache_dir / "feed.json")
         self._speeds: dict[str, float] = {}
-        self._summary_at = 0.0
         self._download_running = False
         self._checksums_cache: tuple[str, ChecksumIndex] | None = None
 
@@ -229,14 +255,15 @@ class App(TreeModelMixin, DialogMixin):
         self._cache_local_index_enabled = True        # worker-thread-safe copy
         self._index_after: str | None = None
         self._index_runner = IndexRunner()            # at most one background index
+        self._index_cache_summary: IndexSummary | None = None
         self._index_progress = ProgressEstimator()    # index bar; separate from downloads
         self.detect_removed = tk.BooleanVar(value=True)   # Settings > Advanced
         self._removed_files: dict[str, RemovedFile] = {}  # tree iid -> removed local file
         self._removed_hidden_keys: set[str] = set()       # hidden for this session
-        self._removed_folder_keys: set[str] = set()       # folder rows added for removed files
         self._removed_root: Path | None = None            # where _removed\ lives
         self._compare_rows: list[tuple] = []              # rows for the CSV export
         self._file_local_size: dict[str, int | None] = {}
+        self._file_local_date: dict[str, date | None] = {}   # local file mtime (matched files)
         self._column_visible: dict[str, tk.BooleanVar] = {}
         self.selection_store = SelectionStore(state_dir() / SELECTION_FILE)
         self._selection_dirty = False
@@ -350,23 +377,15 @@ class App(TreeModelMixin, DialogMixin):
                 widths = json.loads(columns)
             except ValueError:
                 widths = {}
-            for name, width in widths.items():
-                if name in ("#0", "sel", "size", "modified", "local", "tags",
-                            "update", "status", "local_size", "local_path"):
-                    try:
-                        width = int(width)
-                    except (TypeError, ValueError):
+            if isinstance(widths, dict):
+                for name, width in widths.items():
+                    # Saved widths are clamped to sane min/max values only; any
+                    # column may be wider or narrower than its default.
+                    clamped = clamp_column_width(name, width)
+                    if clamped is None:
                         continue
-                    # Keep the restored layout usable: File stretches, Status
-                    # stays content-sized and numeric columns stay compact.
-                    if name == "#0":
-                        width = max(250, width)
-                    elif name == "status":
-                        width = max(160, min(220, width))
-                    elif name == "update":
-                        width = max(180, min(300, width))
                     try:
-                        self.tree.column(name, width=max(36, width))
+                        self.tree.column(name, width=clamped)
                     except tk.TclError:
                         continue
         if values.get("maximized", "") == "1" and self.root.state() != "withdrawn":
@@ -422,9 +441,7 @@ class App(TreeModelMixin, DialogMixin):
             values["maximized"] = "1" if self.root.state() == "zoomed" else "0"
         try:
             columns = {name: int(float(self.tree.column(name, "width")))
-                       for name in ("#0", "sel", "size", "modified", "local",
-                                    "tags", "update", "status", "local_size",
-                                    "local_path")}
+                       for name in TREE_COLUMN_NAMES}
             values["tree_columns"] = json.dumps(columns)
         except (tk.TclError, ValueError):
             pass
@@ -482,7 +499,7 @@ class App(TreeModelMixin, DialogMixin):
         return (f"Compare: {counts.get(NEW, 0):,} new, "
                 f"{counts.get(UPDATE, 0):,} update, "
                 f"{counts.get(CURRENT, 0):,} current, "
-                f"{counts.get(REMOVED, 0):,} removed "
+                f"{counts.get(REMOVED, 0):,} to delete "
                 f"({ignored:,} ignored: same size, newer server date)")
 
     @staticmethod
@@ -507,9 +524,25 @@ class App(TreeModelMixin, DialogMixin):
     def _name_index_for(self, folder: Path, force: bool = False) -> NameIndex:
         """Name index of *folder*, from memory, then the disk cache, else a walk.
 
-        *force* ignores both caches (the "Update local index" action).
+        *force* ignores both caches (the "Update local index" action). When the
+        startup/compare quick refresh is already running, wait for it instead
+        of starting a second concurrent build.
         """
         key = str(normalize_user_path(folder)).casefold()
+        with self._name_index_lock:
+            cached = None if force else self._name_index_cache.get(key)
+            if cached is not None:
+                return cached
+        if not force and self._index_runner.running:
+            while self._index_runner.running:
+                time.sleep(0.05)
+            outcome = self._index_runner.last_outcome
+            if (outcome is not None and outcome.status == "ok"
+                    and outcome.index is not None
+                    and normalize_user_path(outcome.root) == normalize_user_path(folder)):
+                with self._name_index_lock:
+                    self._name_index_cache[key] = outcome.index
+                return outcome.index
         with self._name_index_lock:
             cached = None if force else self._name_index_cache.get(key)
             if cached is not None:
@@ -582,8 +615,9 @@ class App(TreeModelMixin, DialogMixin):
         self.index_btn.configure(text="Cancel index")
         self.index_bar.configure(value=0)
         self.index_bar.grid()
-        self.index_label.configure(text=format_index_status(None, running=True))
-        self.status_label.configure(text="Indexing local folder…")
+        self.index_label.configure(
+            text=format_index_status(self._index_cache_summary, running=True))
+        self.status_label.configure(text="Indexing local folder\u2026")
         return True
 
     def cancel_local_index(self) -> None:
@@ -592,11 +626,11 @@ class App(TreeModelMixin, DialogMixin):
             self.status_label.configure(text="Cancelling index…")
 
     def _index_button_clicked(self) -> None:
-        """Main window button: start an update, or cancel the one running."""
+        """Main window button: forced full rescan, or cancel the one running."""
         if self._index_runner.running:
             self.cancel_local_index()
         else:
-            self.start_local_index(full=False)
+            self.start_local_index(full=True)
 
     def _index_menu_popup(self, event) -> None:  # noqa: ANN001
         try:
@@ -617,7 +651,8 @@ class App(TreeModelMixin, DialogMixin):
         eta = self._index_progress.eta_seconds(done, total)
         self.index_bar.configure(value=round(fraction * 100, 2))
         self.index_label.configure(
-            text=format_index_status(None, running=True, fraction=fraction))
+            text=format_index_status(self._index_cache_summary, running=True,
+                                     fraction=fraction))
         self.status_label.configure(
             text=format_progress_line(files, done, total, eta))
 
@@ -627,6 +662,9 @@ class App(TreeModelMixin, DialogMixin):
         if outcome.status == "ok" and outcome.index is not None and outcome.stats is not None:
             key = str(normalize_user_path(outcome.root)).casefold()
             self._name_index_cache[key] = outcome.index   # GUI thread; compares read it
+            self._index_cache_summary = IndexSummary(outcome.stats.files, time.time())
+            self.index_label.configure(
+                text=format_index_status(self._index_cache_summary, now=time.time()))
             self._append(f"Local index updated: {outcome.stats.files:,} files in "
                          f"{outcome.stats.directories:,} folders "
                          f"({outcome.seconds:.1f} s)")
@@ -651,6 +689,7 @@ class App(TreeModelMixin, DialogMixin):
             self._set_index_label(None)
             return
         if not self._cache_local_index_enabled:
+            self._index_cache_summary = None
             self.index_label.configure(text="Index: caching is off")
             return
         cache_path = index_cache_path(self.cache_dir, normalize_user_path(folder_text))
@@ -661,6 +700,7 @@ class App(TreeModelMixin, DialogMixin):
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_index_label(self, summary) -> None:  # noqa: ANN001
+        self._index_cache_summary = summary
         if self._index_runner.running:
             return  # the progress text owns the label while a build runs
         self.index_label.configure(text=format_index_status(summary, now=time.time()))
@@ -1057,16 +1097,16 @@ class App(TreeModelMixin, DialogMixin):
         ttk.Button(buttons, text="Collapse All", command=self._collapse_all).pack(side="left", padx=4)
         ttk.Button(buttons, text="Select New", command=self._select_new).pack(side="left", padx=(12, 4))
         ttk.Button(buttons, text="Select Updates", command=self._select_updates).pack(side="left", padx=4)
-        self.removed_btn = ttk.Menubutton(buttons, text="Removed files \u25be")
+        self.removed_btn = ttk.Menubutton(buttons, text="Files to delete \u25be")
         self._removed_menu = tk.Menu(self.removed_btn, tearoff=0)
         self._removed_menu.add_command(
-            label="Keep (hide) all removed files",
-            command=lambda: self._removed_action("keep", self._visible_removed_iids()))
+            label="Select files to delete",
+            command=lambda: self._select_removed(self._visible_removed_iids()))
         self._removed_menu.add_command(
-            label="Move all to _removed folder\u2026",
+            label="Move to _removed folder\u2026",
             command=lambda: self._removed_action("move", self._visible_removed_iids()))
         self._removed_menu.add_command(
-            label="Delete all permanently\u2026",
+            label="Delete permanently\u2026",
             command=lambda: self._removed_action("delete", self._visible_removed_iids()))
         self.removed_btn.configure(menu=self._removed_menu)
         self.removed_btn.pack(side="left", padx=(12, 4))
@@ -1105,29 +1145,20 @@ class App(TreeModelMixin, DialogMixin):
                                             "Shift+click for a range)", padding=4)
         frame.pack(fill="both", expand=True, padx=8, pady=(4, 0))
 
-        columns = ("sel", "size", "modified", "local", "tags", "update", "status",
-                   "local_size", "local_path")
-        self.tree = ttk.Treeview(frame, columns=columns, show="tree headings", height=8,
-                                 selectmode="browse")
+        self.tree = ttk.Treeview(frame, columns=TREE_COLUMNS, show="tree headings",
+                                 height=8, selectmode="browse")
         self.tree.heading("#0", text="File", command=lambda: self._sort_by("name"))
-        # File is the only stretching column: it takes all extra width so the
-        # fixed numeric/status columns stay readable at every window size.
-        self.tree.column("#0", width=320, minwidth=250, anchor="w", stretch=True)
-        for column, text, width, anchor, stretch, minwidth in (
-            ("sel", "Sel", 40, "center", False, 36),
-            ("size", "Size", 82, "e", False, 60),
-            ("modified", "Modified", 92, "center", False, 70),
-            ("local", "Local", 150, "w", False, 90),
-            ("tags", "Tags", 130, "w", False, 80),
-            ("update", "Update", 220, "center", False, 180),
-            ("status", "Status", 180, "w", False, 160),
-            ("local_size", "Local size", 90, "e", False, 70),
-            ("local_path", "Local path", 280, "w", False, 140),
-        ):
-            self.tree.heading(column, text=text,
+        # File stretches with the window but stays manually resizable; every other
+        # column is resizable too (small minimum, no fixed lock). Widths persist.
+        self.tree.column("#0", width=DEFAULT_COLUMN_WIDTHS["#0"], minwidth=MIN_FILE_WIDTH,
+                         anchor="w", stretch=True)
+        for column in TREE_COLUMNS:
+            anchor = {"sel": "center", "update": "center", "modified": "center",
+                      "local_date": "center", "size": "e", "local_size": "e"}.get(column, "w")
+            self.tree.heading(column, text=TREE_COLUMN_LABELS[column],
                               command=lambda c=column: self._sort_by(c))
-            self.tree.column(column, width=width, minwidth=minwidth,
-                             anchor=anchor, stretch=stretch)
+            self.tree.column(column, width=DEFAULT_COLUMN_WIDTHS[column],
+                             minwidth=MIN_COLUMN_WIDTH, anchor=anchor, stretch=False)
 
         self.tree.tag_configure(PENDING, background="#dbeafe", foreground="#123a75")
         self.tree.tag_configure(EXCLUDED, background="#ffffff", foreground="#9ca3af")
@@ -1137,8 +1168,9 @@ class App(TreeModelMixin, DialogMixin):
         self.tree.tag_configure("failed", foreground="#b91c1c")
         self.tree.tag_configure("removed", foreground="#9a3412", background="#ffedd5")
         self._column_visible = {
-            column: tk.BooleanVar(value=column != "local_path")
-            for column in ("local_size", "modified", "local", "tags", "local_path")
+            column: tk.BooleanVar(value=column not in DEFAULT_HIDDEN_COLUMNS)
+            for column in ("local_size", "modified", "local_date", "local", "tags",
+                           "local_path")
         }
         self._apply_display_columns()
 
@@ -1571,6 +1603,7 @@ class App(TreeModelMixin, DialogMixin):
         root = Path(compare_text or output)
         index = LocalFileIndex()
         name_cache: list[NameIndex] = []
+        scanned = self._scanned_folder_keys
 
         def name_getter() -> NameIndex:
             if not name_cache:
@@ -1590,7 +1623,7 @@ class App(TreeModelMixin, DialogMixin):
                 url, base, root, sizes.get(url), index=index,
                 name_index=name_getter if match_by_name else None,
                 scope_prefix=prefix or None, mapped=mapped,
-                legacy_root=Path(output))
+                legacy_root=Path(output), scanned_folders=scanned)
             resolutions.append(resolution)
             local_stat = resolution.stat
             if resolution.path is not None:
@@ -1625,16 +1658,16 @@ class App(TreeModelMixin, DialogMixin):
         display_root = root
         display_prefix = prefix if compare_text else ""
         if detect_removed:
-            if compare_text:
-                subtree = root
-            else:
+            if not compare_text:
                 # Output mode: the scan's top folder lives at output/<mapped base>.
                 display_root = Path(output) / local_path_for(
                     base.rstrip("/") + "/_probe", base).parent
-                subtree = (display_root.joinpath(*prefix.split("/")) if prefix
-                           else display_root)
+            # Only the local folders of the scanned remote folders are checked.
             removed_files = find_removed(
-                root, subtree, matched_paths,
+                root,
+                scope_folders(Path(display_root),
+                              (remote_folder_parts(url, base) for url in urls)),
+                matched_paths,
                 accept=lambda name: not filter_exts or name.lower().endswith(filter_exts))
         self.q.put((EV_COMPARE, {"results": results,
                                  "target": compare_text or output,
@@ -1729,6 +1762,7 @@ class App(TreeModelMixin, DialogMixin):
         name_lock = threading.Lock()
         name_cache: list[NameIndex] = []
         resolved: dict[str, LocalResolution] = {}
+        scanned = self._scanned_folder_keys
         content_cache = (SignatureCache(content_cache_path(self.cache_dir, base))
                          if opts.content_check else None)
 
@@ -1749,7 +1783,7 @@ class App(TreeModelMixin, DialogMixin):
                 url, base, Path(local_dir), remote_size, index=index,
                 name_index=name_getter if opts.match_by_name else None,
                 scope_prefix=prefix or None, legacy_root=Path(local_dir),
-                lock=index_lock)
+                lock=index_lock, scanned_folders=scanned)
             resolved[url] = resolution
             local_path = resolution.path or Path(local_dir).joinpath(
                 *display_path_for(url, base).split("/"))
@@ -1812,8 +1846,10 @@ class App(TreeModelMixin, DialogMixin):
             keep = [Path(row[5]) for row in results]
             for item in resolved.values():
                 keep.extend(item.candidates)
-            removed_files = find_removed(Path(local_dir), Path(local_dir), keep,
-                                         accept=opts.ext_allowed)
+            removed_files = find_removed(
+                Path(local_dir),
+                scope_folders(Path(local_dir), (remote_folder_parts(url, base) for url in urls)),
+                keep, accept=opts.ext_allowed)
         elif opts.detect_removed:
             self.q.put((EV_LOG, "Removed-file detection skipped: some files could "
                                 "not be compared."))
@@ -1867,6 +1903,7 @@ class App(TreeModelMixin, DialogMixin):
             self._file_remote_size[url] = remote_size
             self._file_local_path[url] = Path(local_path)
             self._file_local_size[url] = local_size
+            self._file_local_date[url] = local_date
             if local_note is not None:
                 self._set_file_local_note(url, local_note)
             if len(row) > 8:
@@ -1913,7 +1950,7 @@ class App(TreeModelMixin, DialogMixin):
         summary = (f"Compared {len(results):,} file(s) with "
                    f"{target or 'local folder'} — {compare_line}")
         if removed:
-            summary += f" | Removed: {len(removed):,} (not deleted)"
+            summary += f" | To delete: {len(removed):,} (not deleted)"
         self.status_label.configure(text=summary)
         self._append(compare_line)
         self._append_date_note(ignored)
@@ -1956,14 +1993,14 @@ class App(TreeModelMixin, DialogMixin):
             if self.tree.exists(iid):
                 self.tree.delete(iid)
         self._removed_files.clear()
-        for key in sorted(self._removed_folder_keys, key=len, reverse=True):
-            if self.tree.exists(key) and not self.tree.get_children(key):
-                self.tree.delete(key)
-                self._folders.pop(key, None)
-                self._removed_folder_keys.discard(key)
 
     def _insert_removed_rows(self, files: list[RemovedFile], payload: dict) -> None:
-        """Show removed local files under their folders (never selectable)."""
+        """Show local files to delete under their folders (never selectable).
+
+        Only files in a folder that a scanned remote folder maps to get a row.
+        A file whose folder has no row in the tree is skipped, so a local-only
+        folder can never appear in the list.
+        """
         removed_root = payload.get("removed_root") or ""
         self._removed_root = Path(removed_root) if removed_root else None
         display_root = Path(payload.get("display_root") or removed_root or ".")
@@ -1978,22 +2015,20 @@ class App(TreeModelMixin, DialogMixin):
                 parts = prefix_parts + [item.path.name]
             if not parts:
                 continue
-            parent = ""
-            chain: list[str] = []
-            for part in parts[:-1]:
-                chain.append(part)
-                key = FOLDER_PREFIX + "/".join(chain)
-                if not self.tree.exists(key):
-                    self.tree.insert(parent, "end", iid=key, text=part, tags=(FOLDER,))
-                    self._removed_folder_keys.add(key)
-                self._folders.setdefault(key, key)
-                parent = key
+            folder_parts = parts[:-1]
+            parent = FOLDER_PREFIX + "/".join(folder_parts) if folder_parts else ""
+            if folder_parts and not self.tree.exists(parent):
+                continue  # not a scanned remote folder: never listed
             iid = REMOVED_IID_PREFIX + str(item.path)
-            size_text = human_bytes(item.size)
+            values = {
+                "sel": "", "size": "", "local_size": human_bytes(item.size),
+                "modified": "", "local_date": item.local_date.isoformat(),
+                "local": "none", "tags": "", "update": TO_DELETE_TEXT,
+                "status": "Not on server", "local_path": str(item.path),
+            }
             self._removed_files[iid] = item
             self.tree.insert(parent, "end", iid=iid, text=parts[-1],
-                             values=("", size_text, "", item.local_date.isoformat(), "",
-                                     REMOVED, "Not on server", size_text, str(item.path)),
+                             values=tuple(values[column] for column in TREE_COLUMNS),
                              tags=("removed",))
 
     def _removed_iids_under(self, iid: str) -> list[str]:
@@ -2023,28 +2058,89 @@ class App(TreeModelMixin, DialogMixin):
             if self.tree.exists(iid):
                 self.tree.delete(iid)
             self._removed_files.pop(iid, None)
-        for key in sorted(self._removed_folder_keys, key=len, reverse=True):
-            if self.tree.exists(key) and not self.tree.get_children(key):
-                self.tree.delete(key)
-                self._folders.pop(key, None)
-                self._removed_folder_keys.discard(key)
         self._rebuild_folder_summaries()
 
+    def _select_removed(self, iids: list[str]) -> None:
+        """Highlight the files to delete in the tree (they are never ticked)."""
+        shown = [iid for iid in iids if self.tree.exists(iid)]
+        if not shown:
+            messagebox.showinfo(APP_NAME, "There are no files to delete.")
+            return
+        self.tree.selection_set(shown)
+        self.tree.see(shown[0])
+        self._append(f"Selected {len(shown):,} file(s) to delete (not ticked for download).")
+
+    def _show_removed_list(self, iids: list[str], title: str = "Files to delete") -> None:
+        """Dialog listing the files to delete, with the same actions as the menu."""
+        items = [(iid, self._removed_files[iid]) for iid in iids
+                 if iid in self._removed_files
+                 and path_key(self._removed_files[iid].path) not in self._removed_hidden_keys]
+        if not items:
+            messagebox.showinfo(APP_NAME, "There are no files to delete here.")
+            return
+        listed = [iid for iid, _ in items]
+        files = [item for _, item in items]
+        count, size = totals(files)
+        window = tk.Toplevel(self.root)
+        window.title(f"{APP_NAME} - {title}")
+        window.transient(self.root)
+        ttk.Label(window, padding=(10, 8), wraplength=620, justify="left", text=(
+            f"{count:,} file(s) on disk with no match on the server "
+            f"({human_bytes(size)}). Nothing is deleted or moved until you confirm.")
+        ).pack(fill="x")
+        frame = ttk.Frame(window, padding=(10, 0))
+        frame.pack(fill="both", expand=True)
+        listing = ttk.Treeview(frame, columns=("size", "date", "path"), show="headings",
+                               height=12, selectmode="extended")
+        listing.heading("size", text="Local size")
+        listing.heading("date", text="Local date")
+        listing.heading("path", text="Path")
+        listing.column("size", width=100, minwidth=40, anchor="e", stretch=False)
+        listing.column("date", width=100, minwidth=40, anchor="center", stretch=False)
+        listing.column("path", width=460, minwidth=120, anchor="w", stretch=True)
+        for iid, item in items:
+            listing.insert("", "end", iid=iid, values=(
+                human_bytes(item.size), item.local_date.isoformat(), item.relative))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=listing.yview)
+        listing.configure(yscrollcommand=scroll.set)
+        listing.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        buttons = ttk.Frame(window, padding=10)
+        buttons.pack(fill="x")
+
+        def run(action: str) -> None:
+            window.destroy()
+            self._removed_action(action, listed)
+
+        def hide() -> None:
+            window.destroy()
+            self._removed_action("keep", listed)
+
+        ttk.Button(buttons, text="Move to _removed folder…",
+                   command=lambda: run("move")).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Delete permanently…",
+                   command=lambda: run("delete")).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Hide from list",
+                   command=hide).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Close", command=window.destroy).pack(side="right", padx=4)
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+
     def _removed_action(self, action: str, iids: list[str]) -> None:
-        """Keep (hide), move to _removed, or delete removed files. Always confirmed."""
+        """Hide, move to _removed, or delete files to delete. Always confirmed."""
         items = [(iid, self._removed_files[iid]) for iid in iids
                  if iid in self._removed_files]
         if not items:
-            messagebox.showinfo(APP_NAME, "There are no removed files here.")
+            messagebox.showinfo(APP_NAME, "There are no files to delete here.")
             return
         files = [item for _, item in items]
         count, size = totals(files)
+        sample = sample_paths(files)
         if action == "keep":
             for iid, item in items:
                 self._removed_hidden_keys.add(path_key(item.path))
                 if self.tree.exists(iid):
                     self.tree.detach(iid)
-            self._append(f"Hidden {count:,} removed file(s) for this session "
+            self._append(f"Hidden {count:,} file(s) to delete for this session "
                          "(still on disk).")
             return
         if action == "move":
@@ -2054,9 +2150,10 @@ class App(TreeModelMixin, DialogMixin):
             destination = self._removed_root / REMOVED_FOLDER
             if not messagebox.askyesno(
                     APP_NAME,
-                    f"Move {count:,} removed file(s) ({human_bytes(size)}) into:\n\n"
-                    f"{destination}\n\nNothing is overwritten: a file whose target "
-                    "already exists is skipped.\n\nContinue?"):
+                    f"Move {count:,} file(s) ({human_bytes(size)}) into:\n\n"
+                    f"{destination}\n\nSample:\n{sample}\n\n"
+                    "Nothing is overwritten: a file whose target already exists is "
+                    "skipped.\n\nContinue?"):
                 return
             outcomes = move_removed(files, self._removed_root, log=self._append)
             self._forget_removed([iid for (iid, _), outcome in zip(items, outcomes)
@@ -2064,8 +2161,8 @@ class App(TreeModelMixin, DialogMixin):
         elif action == "delete":
             if not messagebox.askyesno(
                     APP_NAME,
-                    f"Permanently delete {count:,} removed file(s) ({human_bytes(size)})?"
-                    "\n\nThis cannot be undone."):
+                    f"Permanently delete {count:,} file(s) ({human_bytes(size)})?\n\n"
+                    f"Sample:\n{sample}\n\nThis cannot be undone."):
                 return
             if needs_second_confirmation(count) and not messagebox.askyesno(
                     APP_NAME,
@@ -2075,10 +2172,12 @@ class App(TreeModelMixin, DialogMixin):
             outcomes = delete_removed(files, log=self._append)
             self._forget_removed([iid for (iid, _), outcome in zip(items, outcomes)
                                   if outcome.done])
+        else:
+            return
         done = sum(1 for outcome in outcomes if outcome.done)
-        self._append(f"{action.capitalize()}: {done:,} of {count:,} removed file(s) done.")
+        self._append(f"{action.capitalize()}: {done:,} of {count:,} file(s) to delete done.")
         self.status_label.configure(
-            text=f"Removed files left: {len(self._removed_files):,}.")
+            text=f"Files to delete left: {len(self._removed_files):,}.")
 
     def _export_compare_report(self) -> None:
         if not self._compare_rows:
@@ -2096,9 +2195,9 @@ class App(TreeModelMixin, DialogMixin):
             return
         self._append(f"Compare report written: {count:,} row(s) to {path}.")
 
-    _COLUMN_LABELS = (("local_size", "Local size"), ("modified", "Modified"),
-                      ("local", "Local"), ("tags", "Tags"),
-                      ("local_path", "Local path"))
+    _COLUMN_LABELS = (("local_size", "Local size"), ("modified", "Remote date"),
+                      ("local_date", "Local date"), ("local", "Match"),
+                      ("tags", "Tags"), ("local_path", "Local path"))
 
     def _show_column_menu(self, event) -> str:  # noqa: ANN001
         menu = tk.Menu(self.root, tearoff=0)
@@ -2112,12 +2211,26 @@ class App(TreeModelMixin, DialogMixin):
         return "break"
 
     def _apply_display_columns(self) -> None:
-        order = ("sel", "size", "local_size", "modified", "local", "tags",
-                 "update", "status", "local_path")
-        shown = tuple(column for column in order
+        shown = tuple(column for column in TREE_COLUMNS
                       if column not in self._column_visible
                       or self._column_visible[column].get())
         self.tree.configure(displaycolumns=shown)
+
+    def _reset_columns(self) -> None:
+        """More > Reset columns: default widths, visibility and sort order."""
+        for column in TREE_COLUMN_NAMES:
+            self.tree.column(column, width=DEFAULT_COLUMN_WIDTHS[column])
+        for column, variable in self._column_visible.items():
+            variable.set(column not in DEFAULT_HIDDEN_COLUMNS)
+        self._tags_auto_hidden = False
+        self._apply_display_columns()
+        self._update_tags_column(any(self.tree.set(iid, "tags")
+                                     for iid in self._iid_by_name.values()))
+        self._sort_column = None
+        self._apply_change_filter(force=True)
+        self._update_headings()
+        self._save_settings()
+        self._append("Columns reset to their default widths and visibility.")
 
     def _update_tags_column(self, has_tags: bool) -> None:
         """Hide Tags automatically when nothing in the list carries one.
@@ -2572,6 +2685,10 @@ class App(TreeModelMixin, DialogMixin):
 
             if not files and not self.stop:
                 files = [ListingEntry(url, os.path.basename(urlparse(url).path) or "download")]
+            # Every remote folder of this scan: a local file in another one's
+            # folder is never matched by name to this scan's files.
+            scanned = scanned_folder_keys((entry.url for entry in files), url)
+            self._scanned_folder_keys = scanned
 
             # Phase A: resolve every file with the shared resolver. Sizes are
             # used when already known; unknown sizes are fetched in phase B.
@@ -2596,7 +2713,7 @@ class App(TreeModelMixin, DialogMixin):
                     entry.url, url, compare_root, size, index=index,
                     name_index=name_getter if opts.match_by_name else None,
                     mapped=mapped, legacy_root=client.opts.output,
-                    lock=index_lock)
+                    lock=index_lock, scanned_folders=scanned)
 
             def expected_path(entry: ListingEntry) -> Path:
                 if compare_dir:
@@ -2854,6 +2971,198 @@ class App(TreeModelMixin, DialogMixin):
             return True
         return False
 
+    def _resolved_download_targets(
+            self, urls: list[str],
+            overrides: dict[str, Path | None] | None = None,
+    ) -> dict[str, Path | None]:
+        """Final local path for every download, applying the one output rule.
+
+        New files go to ``<Output>/<path relative to the URL base>``; an
+        Update (or hand-ticked Current) keeps the path where it was matched.
+        Any plan that would re-create the URL base folder inside Output is
+        corrected here, and the correction is logged once per run.
+        """
+        overrides = overrides or {}
+        base_url = self._scan_base_url or clean_url(self.url.get())
+        output_text = self.out.get().strip()
+        output = normalize_user_path(output_text) if output_text else None
+        base_name = base_folder_name(base_url)
+        foreign = self._scanned_folder_keys
+        resolved: dict[str, Path | None] = {}
+        corrected = 0
+        matched_fixed = 0
+        for url in urls:
+            status = self._file_update.get(url)
+            matched = self._file_local_path.get(url)
+            override = overrides.get(url)
+            prefer_matched = (status in (UPDATE, SIZE_DIFF, CURRENT)
+                              and matched is not None)
+            if prefer_matched:
+                target = Path(matched)
+                if override is not None and Path(override) != Path(matched):
+                    matched_fixed += 1
+            elif status == NEW and output is not None:
+                target = output / local_path_for(url, base_url)
+            elif override is not None:
+                target = Path(override)
+            elif output is not None:
+                target = output / local_path_for(url, base_url)
+            elif matched is not None:
+                target = Path(matched)
+            else:
+                target = None
+            if target is None:
+                resolved[url] = None
+                continue
+            if output is not None:
+                fixed, warning = download_target(
+                    output, url, base_url, target_override=target,
+                    foreign_folders=foreign)
+                if warning is not None:
+                    if "another scanned remote folder" in warning:
+                        self._append(f"[path] {Path(url).name}: {warning}")
+                    else:
+                        corrected += 1
+                target = fixed
+            resolved[url] = target
+
+        # One local file must never be written by two remote files of a run, and
+        # never overwritten when it is the matched file of another remote file.
+        owners: dict[str, str] = {}
+        for other, path in self._file_local_path.items():
+            if self._file_update.get(other) in (UPDATE, SIZE_DIFF, CURRENT):
+                owners.setdefault(path_key(path), other)
+        claimed: dict[str, str] = {}
+        conflict_urls: set[str] = set()
+
+        def expected_key(item: str) -> str:
+            return path_key(self._expected_download_path(item, base_url, output) or "")
+
+        for url in urls:
+            target = resolved.get(url)
+            if target is None:
+                continue
+            key = path_key(target)
+            owner = owners.get(key)
+            if owner is not None and owner != url:
+                resolved[url] = None
+                conflict_urls.add(url)
+                self._append(f"[path] {Path(url).name}: skipped; '{target}' is the "
+                             "matched local file of another remote file")
+                continue
+            first = claimed.get(key)
+            if first is None:
+                claimed[key] = url
+                continue
+            if expected_key(url) == key and expected_key(first) != key:
+                loser, claimed[key] = first, url
+            else:
+                loser = url
+            resolved[loser] = None
+            conflict_urls.add(loser)
+            self._append(f"[path] {Path(loser).name}: skipped; '{target}' is also the "
+                         "target of another remote file in this run")
+        # Conflicting URLs are dropped from the run by _start_download; a None
+        # target here would otherwise fall back to the mapped path.
+        self._target_conflicts = conflict_urls
+        conflicts = len(conflict_urls)
+
+        if corrected or matched_fixed or conflicts:
+            notes = []
+            if corrected:
+                notes.append(f"{corrected:,} target(s) placed under Output/<relative "
+                             f"path> instead of a nested '{base_name}' folder")
+            if matched_fixed:
+                notes.append(f"{matched_fixed:,} update target(s) use the matched "
+                             "local file")
+            if conflicts:
+                notes.append(f"{conflicts:,} target conflict(s) skipped")
+            self._append("[path] " + "; ".join(notes) + ".")
+        return resolved
+
+    def _expected_download_path(self, url: str, base_url: str,
+                                output: Path | None) -> Path | None:
+        """Where *url* belongs under the mapping rule.
+
+        An existing file (Update, or a Current row) belongs where it was
+        matched; anything else belongs at ``<output>/<path relative to base>``.
+        """
+        status = self._file_update.get(url)
+        matched = self._file_local_path.get(url)
+        if status in (UPDATE, SIZE_DIFF, CURRENT) and matched is not None:
+            return Path(matched)
+        if output is None:
+            return None
+        return output / local_path_for(url, base_url)
+
+    def find_nested_duplicates(self) -> None:
+        """Look only inside ``<Output>/<URL base folder>`` and optionally merge it."""
+        output_text = self.out.get().strip()
+        base_url = self._scan_base_url or clean_url(self.url.get())
+        base_name = base_folder_name(base_url)
+        if not output_text:
+            messagebox.showwarning(APP_NAME, "Choose an output folder first.")
+            return
+        if not base_name:
+            messagebox.showinfo(
+                APP_NAME, "The current URL has no base folder name to look for.")
+            return
+        output = normalize_user_path(output_text)
+        target = output / base_name
+        self._append(f"Looking for the nested duplicate folder '{target}' "
+                     "(read-only until you confirm) \u2026")
+        self.status_label.configure(text=f"Looking for '{target}' \u2026")
+
+        def worker() -> None:
+            try:
+                source = find_nested_folder(output, base_name)
+                self.q.put((EV_DUPLICATES,
+                            scan_folder(source) if source is not None else None))
+            except Exception as error:  # noqa: BLE001 - reported, never fatal
+                self.q.put((EV_LOG, f"[duplicates] scan failed: {error}"))
+                self.q.put((EV_DUPLICATES, None))
+
+        threading.Thread(target=worker, name="duplicate-scan", daemon=True).start()
+
+    def _handle_duplicates(self, result) -> None:  # noqa: ANN001
+        if result is None:
+            self._append("[duplicates] No nested folder named like the URL base "
+                         "was found under Output.")
+            self.status_label.configure(text="No nested duplicate folder found.")
+            return
+        summary = (f"[duplicates] {result.folder}: {result.files:,} file(s), "
+                   f"{human_bytes(result.size)}")
+        self._append(summary)
+        for name in sorted(result.per_folder, key=str.casefold)[:8]:
+            count, size = result.per_folder[name]
+            self._append(f"[duplicates]   {name}: {count:,} file(s), "
+                         f"{human_bytes(size)}")
+        self.status_label.configure(text=summary)
+        if not result.files:
+            return
+        parent = result.folder.parent
+        if not messagebox.askyesno(
+                APP_NAME,
+                f"Found '{result.folder}' with {result.files:,} file(s) "
+                f"({human_bytes(result.size)}) inside Output.\n\n"
+                f"Move them into '{parent}' at the same relative paths?\n"
+                "Existing files are kept and nothing is deleted.",
+                parent=self.root):
+            return
+
+        def move_worker() -> None:
+            moved = merge_into_parent(result.folder, parent)
+            message = (f"[duplicates] Moved {moved.moved:,} file(s) "
+                       f"({human_bytes(moved.moved_bytes)}); kept "
+                       f"{moved.skipped:,} existing destination file(s)")
+            if moved.errors:
+                message += f"; {len(moved.errors):,} error(s)"
+            self.q.put((EV_LOG, message))
+            self.q.put((EV_STATUS, "Duplicate folder merge finished."))
+
+        threading.Thread(target=move_worker, name="duplicate-move",
+                         daemon=True).start()
+
     def start(self) -> None:
         output = self.out.get().strip()
         if not output:
@@ -3071,6 +3380,17 @@ class App(TreeModelMixin, DialogMixin):
             allowance = self._allowance_text(site)
             if allowance:
                 self._append(allowance)
+        targets = self._resolved_download_targets(urls, targets)
+        held = self._target_conflicts
+        if held:
+            urls = [url for url in urls if url not in held]
+            overwrite = {url for url in overwrite if url not in held}
+            targets = {url: value for url, value in (targets or {}).items()
+                       if url not in held}
+            if not urls:
+                self._append("Nothing to download: every selected file conflicts "
+                             "with another file's target (see [path] lines).")
+                return
         self.stop = False
         self.controller.begin_download()
         self._resume_state = None
@@ -3082,6 +3402,12 @@ class App(TreeModelMixin, DialogMixin):
         self.failures_btn.configure(state="disabled", text="Failed")
         self._run_overwrite = set(overwrite)
         self._run_targets = dict(targets or {})
+        self._run_urls = list(urls)
+        self._run_completed = set()
+        self._run_written = {}
+        self._run_expected = {
+            url: self._expected_download_path(url, base_url, Path(opts.output))
+            for url in urls}
         self._run_manifest = RunManifest(Path(opts.output), base_url)
         self._run_registry = registry
         self._save_queue_state({"urls": urls, "overwrite": overwrite,
@@ -3133,6 +3459,7 @@ class App(TreeModelMixin, DialogMixin):
         # connections are reused across files instead of one session per file.
         client = _client_class()(opts)
         client.start = base_url
+        foreign = self._scanned_folder_keys
 
         def download_one(url: str, failed: list[tuple[str, str]], final_round: bool) -> None:
             nonlocal ok
@@ -3149,7 +3476,8 @@ class App(TreeModelMixin, DialogMixin):
                     url, stop_check=lambda u=url: self.stop or u in self.cancelled,
                     overwrite=url in overwrite,
                     target_override=targets.get(url),
-                    known_size=self._file_remote_size.get(url))
+                    known_size=self._file_remote_size.get(url),
+                    foreign_folders=foreign)
             except DownloadStopped:
                 self.q.put((EV_STOPPED, (url, name)))
             except Exception as error:  # noqa: BLE001
@@ -3159,6 +3487,7 @@ class App(TreeModelMixin, DialogMixin):
                 else:
                     self.q.put((EV_RETRYING, (url, name, str(error))))
             else:
+                self._run_written[url] = str(result.path)
                 with counter_lock:
                     ok += 1
                     completed.add(url)
@@ -3208,20 +3537,36 @@ class App(TreeModelMixin, DialogMixin):
         self.q.put((EV_LIVE, (name, done, total, speed)))
 
     def _poll(self) -> None:
-        try:
-            while True:
-                kind, payload = self.q.get_nowait()
-                self._handle_event(kind, payload)
-        except queue.Empty:
-            pass
-        except Exception as error:  # noqa: BLE001 - keep the UI alive
+        """Drain queued worker events for at most ~30 ms, then yield to Tk.
+
+        A content/size check can queue thousands of progress and batch events.
+        Draining the whole backlog in one callback freezes the window, so each
+        tick is time-boxed and the remaining events are handled on a short
+        follow-up timer.
+        """
+        deadline = time.monotonic() + 0.03
+        while True:
             try:
-                self._append(f"[poll error] {error}")
-            except Exception:  # noqa: BLE001
-                pass
+                kind, payload = self.q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._handle_event(kind, payload)
+            except Exception as error:  # noqa: BLE001 - keep the UI alive
+                try:
+                    self._append(f"[poll error] {error}")
+                except Exception:  # noqa: BLE001
+                    pass
+            if time.monotonic() >= deadline:
+                break
         self._persist_selection()
-        self._refresh_stats()
-        self.root.after(120, self._poll)
+        self._flush_folder_updates()
+        now = time.monotonic()
+        if now - self._stats_at >= 0.25:
+            self._stats_at = now
+            self._refresh_stats()
+        delay = 15 if not self.q.empty() else 120
+        self.root.after(delay, self._poll)
 
     def _handle_event(self, kind: str, payload) -> None:  # noqa: ANN001
         if kind == EV_LOG:
@@ -3260,6 +3605,8 @@ class App(TreeModelMixin, DialogMixin):
                 self._on_content_progress(done, total, repacked)
         elif kind == EV_CONTENT_DONE:
             self._finish_content_check(payload)
+        elif kind == EV_DUPLICATES:
+            self._handle_duplicates(payload)
         elif kind == EV_START:
             if self.tree.exists(payload):
                 self.tree.item(payload, tags=("downloading",))
@@ -3278,6 +3625,13 @@ class App(TreeModelMixin, DialogMixin):
             self._show_error(payload)
         elif kind == EV_DONE:
             self._finish_run(payload)
+        elif kind == EV_POST_RUN:
+            result, has_compare = payload
+            self._apply_post_run(result)
+            self.status_label.configure(text=(
+                f"Refreshed {len(result.rows):,} downloaded file(s) from disk."))
+            if has_compare:
+                self._refresh_index_label()
         elif kind == EV_STATUS:
             self.status_label.configure(text=str(payload))
         elif kind == EV_INDEX_PROGRESS:
@@ -3368,13 +3722,17 @@ class App(TreeModelMixin, DialogMixin):
                 self._content_checked.add(url)
             if status == SIZE_DIFF:
                 status = UPDATE
+            old_status = self._file_update.get(url)
             if detail == REPACKED:
                 self._file_content[url] = detail
                 self._repacked_paths.add(str(local_path))
             self._file_update[url] = status
+            if old_status is not None:
+                self._adjust_final_file(url, old_status, status)
             self._file_remote_size[url] = remote_size
             self._file_local_path[url] = Path(local_path)
             self._file_local_size[url] = local_size
+            self._file_local_date[url] = _local_date
             if local_note is not None:
                 self._set_file_local_note(url, local_note)
             if self.tree.exists(url):
@@ -3389,10 +3747,7 @@ class App(TreeModelMixin, DialogMixin):
         self._clear_urls_pending(done_urls)
         for row in results:
             self._display_file_status(row[0])
-        now = time.monotonic()
-        if now - self._summary_at > 0.5:
-            self._summary_at = now
-            self._rebuild_folder_summaries()
+        self._flush_folder_updates()
 
     def _finish_sizing(self, payload: dict) -> None:
         self._sizing = False
@@ -3448,7 +3803,7 @@ class App(TreeModelMixin, DialogMixin):
         if not candidates:
             return
         base = self._scan_base_url or clean_url(self.url.get())
-        cache = SignatureCache(content_cache_path(self.cache_dir, base))
+        cache_path = content_cache_path(self.cache_dir, base)
         opts = self._opts()
         generation = self._load_gen
         total = len(candidates)
@@ -3464,6 +3819,7 @@ class App(TreeModelMixin, DialogMixin):
         def worker() -> None:
             client = RDownloaderClient(opts)
             client.start = base
+            cache = SignatureCache(cache_path)  # load the large JSON off the GUI thread
             try:
                 totals = run_content_check(
                     client, cache, candidates,
@@ -3491,15 +3847,14 @@ class App(TreeModelMixin, DialogMixin):
         outcomes = list(outcomes)
         flipped = apply_outcomes(self._file_update, self._file_content, outcomes)
         for url in flipped:
+            self._adjust_final_file(url, UPDATE, CURRENT)
             local = self._file_local_path.get(url)
             if local is not None:
                 self._repacked_paths.add(str(local))
         self._clear_urls_pending([url for url, _outcome in outcomes])
         for url, _outcome in outcomes:
             self._display_file_status(url)
-        self._rebuild_folder_summaries()
-        self._apply_change_filter()
-        self._refresh_stats()
+        self._flush_folder_updates()
 
     def _on_content_progress(self, done: int, total: int, repacked: int) -> None:
         self._content_progress.add_sample(done, time.monotonic())
@@ -3518,6 +3873,9 @@ class App(TreeModelMixin, DialogMixin):
             return
         if error is not None:
             self._mark_pending_stopped()
+            self._rebuild_folder_summaries()
+            self._apply_change_filter()
+            self._refresh_stats()
             self._append(f"Content check failed: {error}")
             self.status_label.configure(text="Content check failed (see log)")
             return
@@ -3531,6 +3889,8 @@ class App(TreeModelMixin, DialogMixin):
         self.status_label.configure(
             text=f"Content check: {totals.identical:,} repacked of "
                  f"{totals.compared:,} compared{suffix}")
+        self._rebuild_folder_summaries()
+        self._apply_change_filter()
         self._refresh_stats()
 
     def _report_rows(self) -> list[tuple]:
@@ -3575,6 +3935,64 @@ class App(TreeModelMixin, DialogMixin):
                 self._append(f"Run manifest: {manifest_path}")
         if self._resume_state is None:
             clear_queue(self.queue_path)
+        self._start_post_run_refresh()
+
+    def _start_post_run_refresh(self) -> None:
+        """Re-read every file of the finished run from disk, off the GUI thread.
+
+        The rows are decided from the files as they are now, not from what the
+        worker reported. The compare folder's saved index is updated only for
+        the folders that received files.
+        """
+        urls = list(self._run_urls)
+        self._run_urls = []
+        if not urls:
+            return
+        compare_text = self.compare_var.get().strip()
+        compare_root = normalize_user_path(compare_text) if compare_text else None
+        cache_path = None
+        if (compare_root is not None and self._cache_local_index_enabled
+                and not self._index_runner.running):
+            cache_path = index_cache_path(self.cache_dir, compare_root)
+        files: list[RunFile] = []
+        for url in urls:
+            # The place the worker really wrote wins over the planned target.
+            written = self._run_written.get(url)
+            target = written or self._run_targets.get(url) or self._file_local_path.get(url)
+            previous = self._file_update.get(url, NEW)
+            expected = self._run_expected.get(url)
+            files.append(RunFile(
+                url=url,
+                target=Path(target) if target is not None else None,
+                remote_size=self._file_remote_size.get(url),
+                remote_date=self._file_remote_date.get(url),
+                previous_status=NEW if previous == NEW else UPDATE,
+                reported_ok=url in self._run_completed,
+                expected=Path(expected) if expected is not None else None))
+        self.status_label.configure(text="Re-reading the downloaded files\u2026")
+
+        def worker() -> None:
+            try:
+                result = refresh_run_files(files, compare_root=compare_root,
+                                           cache_path=cache_path)
+            except Exception as error:  # noqa: BLE001 - the run result must still show
+                self.q.put((EV_LOG, f"[refresh] could not re-read the files: {error}"))
+                return
+            if result.listings and compare_root is not None:
+                key = str(normalize_user_path(compare_root)).casefold()
+                with self._name_index_lock:
+                    index = self._name_index_cache.get(key)
+                    if index is not None:
+                        index.replace_directories(result.listings)
+            self.q.put((EV_POST_RUN, (result, compare_root is not None)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_failure_buttons(self) -> None:
+        self.retry_btn.configure(state="normal" if self.failed_urls else "disabled")
+        self.failures_btn.configure(
+            state="normal" if self.failures else "disabled",
+            text=f"Failed ({len(self.failures)})" if self.failures else "Failed")
 
     def _update_speed_label(self) -> None:
         total_bps = sum(self._speeds.values())
@@ -3597,6 +4015,8 @@ class App(TreeModelMixin, DialogMixin):
                           f"Updates: {self.remote_stats['update']:,}",
                           f"Sizes: {self.remote_stats['size']:,}",
                           f"Current: {self.remote_stats['current']:,}"]
+            if self._removed_files:
+                parts.append(f"To delete: {len(self._removed_files):,}")
         if self.run_total:
             parts += [f"Done: {stats['done']}", f"Skipped: {stats['skipped']}"]
             if stats["failed"]:

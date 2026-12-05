@@ -6,6 +6,121 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-05
+
+### Added
+
+- **Remote size**, **Local size**, **Remote date**, **Local date** and **Match** columns for
+  both file and folder rows. Folder rows total the sizes below them (`~` while some sizes
+  are unknown, `—` while none is known); a folder's local date is its newest matched local
+  file. The Match column keeps the match source (`same path`, `other folder`, `ambiguous`).
+- **Files to delete** toolbar menu: **Select files to delete**, **Move to _removed folder…**,
+  **Delete permanently…** and **Show list…**. Every move or delete asks first and shows the
+  count, the size and a sample of paths. Right-click a folder for **Review files to delete
+  in this folder…**. Nothing is deleted automatically.
+- **More > Reset columns** restores the default widths, visibility and sort order.
+- Every column can be resized by dragging, with a small minimum width; the widths are saved
+  and restored within sane limits.
+
+- **More > Find nested duplicate folder** (read-only until confirmed): checks only
+  `<Output>/<URL base folder>` (for example `<Output>/FBNeo`), reports its file count and
+  size per subfolder, and offers to move its files to the matching relative paths under
+  Output. Existing files are kept, nothing is deleted, and the rest of the share is never
+  scanned.
+
+### Changed
+
+- The Update column reads `None` when nothing changed (it used to read `Current`). Files
+  show `New`, `Update` or `To delete`; folder rows read `12 upd, 3 new, 5 to delete`.
+  Internal statuses, filters, the Status column, the log and the CSV report keep their
+  names.
+- Files to delete are only checked inside the local folders of the scanned remote folders.
+  A file counts as to delete when no remote file matched it, including name matches in any
+  scanned folder. Local sub-folders that have no remote counterpart are not checked.
+
+- Files whose listing shows only a rounded size now get one exact size request each on
+  the first scan (cached afterwards), instead of trusting the rounded number.
+
+- After a download run the files are read from disk again. Each file's Local size,
+  Local date, Match and Update value are refreshed, the Remote size cell shows the exact size
+  instead of the live `downloaded/total` text, and rows that are now `None` drop out of the
+  list when **Only changes** is on (folders with nothing left drop out too). Only the folders
+  that received files are listed again, and the saved local index is updated for them; the
+  Index label shows the new time. Nothing else on the share is scanned.
+
+### Fixed
+
+- A file that the client reports as downloaded must now match its expected size. When the
+  server sends no Content-Length, the size from the listing is used. A short transfer keeps its
+  partial file, is not reported as Downloaded, and is listed as **Incomplete** with a Retry.
+- Match by name no longer crosses into another scanned remote folder. A local file in a folder
+  that belongs to another remote folder of the scan (for example `nes\game.7z` for a remote
+  `spectrum/game.7z`) is never the match of a remote file, so the file is **New** and goes to
+  its own folder. The other file is left alone, and Removed detection uses the same rule.
+  Name matching still works for files in unrelated folders, such as a reorganised flat folder.
+- Download targets are checked before a run. A target inside another scanned remote folder falls
+  back to the mapped path with a `[path]` log line. Two remote files that resolve to one local
+  path, or a path that is the matched file of another remote file, are skipped with a `[path]`
+  line instead of overwriting.
+- After a run, a file that was written somewhere other than its mapped path is marked
+  **Incomplete** with the reason **Wrong location** instead of Downloaded.
+
+- A same-size local file that was skipped is labelled `Skipped (already here)` instead of
+  `✓ Skipped`, so a skipped file is never shown as downloaded.
+
+- Local-only folders (for example `_Extra`, or a nested `FBNeo` folder inside a scanned
+  folder) are no longer listed, counted or offered for deletion as removed files.
+
+- Sizes now use one unit base (1 KB = 1024 bytes) everywhere: the Size and Local size
+  columns, the status bar volume, log lines and the size sort order. Before, sizes read
+  from listings were parsed as decimal KB/MB while the app displayed binary units, so
+  files that matched the server were shown as "Update" with sizes about 2.4% smaller
+  than the file on disk.
+- Listings that show a rounded size (for example "886 KB") are read as an approximate
+  hint, with the rounding tolerance kept alongside it. The hint never marks a file
+  Current by itself: the exact size is still read from the server before comparing.
+- Scan and listing-page caches written by earlier builds no longer keep sizes that were
+  derived from rounded listings (they are always whole multiples of 1000 bytes). Those
+  files are probed once more on the next scan; caches written from now on carry a
+  `sizes_v` marker and are trusted as written. Older caches still load.
+- Downloads no longer re-create the URL base folder inside Output (the reported
+  `Output\FBNeo\a2600\...` duplicate layout). The one path rule is now
+  `<Output>\<path relative to the URL base>`, e.g. `Output\a2600\file.7z`, for
+  Download New, Download Updates, Download All, Download Selected, folder-scoped and
+  entire-site downloads, with or without a Compare folder. Existing Update rows keep
+  the exact local path they were matched at. A safety guard logs and corrects any plan
+  (including old resume/retry targets) that would create `<Output>\<URL base folder>`;
+  Site `downloads/` stripping and its legacy migration keep working.
+- The local compare-folder index no longer appears to rebuild on every startup/load.
+  The saved index is shown immediately (`Index: N files · updated X ago`) and a quick
+  background refresh only `stat`s folders; a folder is listed again only when its
+  modification time changed. Unchanged folders reuse their cached files and child
+  folders without calling `os.scandir`. Removed files/folders are dropped and new ones
+  added.
+- Cache keys are normalised (separator style, case and trailing separators), so the
+  same UNC share always maps to one cache file, and the stored root is compared the same
+  way. Directory times are stored as integer nanoseconds and compared with a small
+  tolerance, so SMB rounding or old float caches no longer invalidate unchanged folders.
+  Version 1 caches are upgraded in place.
+- Long index builds checkpoint atomically every few seconds, so an interrupted build
+  resumes instead of starting over; an explicit cancel still restores the previous cache.
+- Loading/Compare no longer starts a second index build while the startup quick refresh
+  is running; it waits for and reuses that result.
+- The main window no longer freezes while thousands of archive content checks finish.
+  `_poll` now drains worker events for at most ~30 ms per tick and reschedules after
+  15 ms while a backlog remains, instead of blocking Tk until the whole queue is empty.
+- Content/size batches update only the rows they touch. Folder counters are maintained
+  incrementally, folder-row/tree-filter/stats refreshes are coalesced to about four per
+  second, and the tree is not normalised on every batch when neither sorting nor
+  **Only changes** is active. The content worker also throttles progress reports to
+  ~200 ms and loads the signature cache off the GUI thread. The status line now advances
+  consistently from `Checking contents: 0/N` to `N/N`.
+
+### Changed
+
+- The main **Update index** button now starts a forced full rescan. Right-click it for
+  **Update (changed folders only)**. Automatic startup/path-change refreshes remain quick.
+
 ## [1.1.0] - 2026-11-29
 
 ### Added

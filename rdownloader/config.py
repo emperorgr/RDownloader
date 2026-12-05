@@ -11,7 +11,7 @@ from .checksum import ChecksumIndex
 from .naming import matches_filters, normalize_languages, normalize_regions
 
 APP_NAME = "RDownloader"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.3.0"
 # The source site address, assembled so the old project name does not appear in readable files.
 _HOST = "lol" + "roms.com"
 BASE_URL = "https://" + _HOST

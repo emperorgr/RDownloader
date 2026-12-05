@@ -1,19 +1,19 @@
 # Troubleshooting
 
-## Login-required sites and cookies
+## Sign-in and cookies for sites that need a session
 
-Some supported sites allow public browsing but require a signed-in session for
-downloads.
+Some supported ROM-listing sites allow browsing publicly but require a signed-in
+session for downloads.
 
 - Use the GUI **Login** window, sign in on the real site, then click **Finish sign-in**
   (or close the window). Do not type credentials directly into the app.
-- Alternatively export a Netscape `cookies.txt` for the site and choose it in the
-  **Cookies** field, or pass `--cookies FILE` on the command line.
+- Alternatively export a Netscape `cookies.txt` for the site's domain and choose it in
+  the **Cookies** field, or pass `--cookies FILE` on the command line.
 - The normal browser session is not shared with RDownloader. Exporting the cookies or
   using the embedded login is required.
-- **Remember session** saves the session-cookie file in the app state folder. The file
-  is plain text and contains login credentials; keep it private and delete it to sign
-  out.
+- **Remember session** saves the session as a cookie file in the app state folder.
+  The file is plain text and contains login credentials; keep it private and
+  delete it to sign out.
 - `RDOWNLOADER_COOKIE` can supply a raw `Cookie:` header for advanced setups. Cookies
   are only sent to matching domains.
 - A `403` without a session is reported as needing a signed-in `cookies.txt`. Check
@@ -23,9 +23,10 @@ downloads.
 
 Some supported sites allow 100 file downloads in a rolling 24-hour window.
 
-- The login window and the signed-in listing page show `N of 100 files in the last 24
-  hours`. RDownloader reads that banner and syncs `limits.json` instead of trusting
-  only its own count.
+- The login window and the site's allowance page show
+  `N of 100 files in the last 24 hours`.
+  RDownloader reads that banner and syncs `limits.json` instead of trusting only its
+  own count.
 - Use **Help > Refresh server allowance** to re-read the counter after downloading in a
   browser or signing in again.
 - A run is limited to the remaining files. If no allowance is left, wait for the window
@@ -33,11 +34,12 @@ Some supported sites allow 100 file downloads in a rolling 24-hour window.
 - The local counter is a safety net. Browser downloads only appear after the server
   banner is refreshed, and the server may reset its window on a different schedule.
 
-## Site folder layout
+## Sites with a leading `downloads/` folder
 
-Some sites link files under a site-wide `downloads/` folder, but RDownloader does not
-mirror that leading folder into the output. A site-root or `/downloads/` scan writes
-`D:\Downloads\raine\...`, not `D:\Downloads\downloads\raine\...`.
+Some supported sites place links under a site-wide `downloads/` folder, but
+RDownloader does not mirror that leading folder into the output. A site-root or
+`/downloads/` scan writes `D:\Downloads\raine\...`, not
+`D:\Downloads\downloads\raine\...`.
 
 If an older version already downloaded files under `<output>\downloads\`, the app moves
 the file to the new location the next time it is selected (including its `.rdpart` and
@@ -56,28 +58,6 @@ date-based updates are enabled.
 Some sites change file contents without changing the byte size. Enable **Settings > Downloads > Also treat a newer server date as an update (can cause
 false updates)** or pass `--trust-dates` to opt into date-based updates. The compare
 log also reports how many date-only changes were ignored because the size matched.
-
-## A .7z shows as Update but its contents are the same
-
-The site sometimes repacks an archive: the files inside are unchanged, but the archive is
-compressed differently, so its size changes. A size-first compare then reports `Update`.
-
-For `.7z` and `.zip` files whose size differs, the app reads the list of files inside both
-archives (names, sizes and CRC32 checksums). When the lists match, the row shows
-`Current (repacked)`, is treated as current and is skipped by **Download Updates**. The
-log line `Content check: N archives compared, N identical (repacked, treated as current),
-N different, N unreadable` gives the totals.
-
-Limits:
-
-- Only `.7z` with `.7z` and `.zip` with `.zip` are compared. Other formats or mixed pairs
-  stay `Update`.
-- The site must answer HTTP Range requests. If it ignores them, large archives stay `Update`.
-- Encrypted 7z archives cannot be read and stay `Update`; encrypted zips are still read
-  from their central directory.
-- A row stays `Update` while the check is still running.
-- Turn the check off with **Settings > Downloads > Compare archive contents when the size
-  differs (.7z / .zip)**.
 
 ## Size column shows "…" or "?"
 
@@ -156,7 +136,7 @@ check) uses the same lookup, so a file gets the same status wherever you start t
    name as the remote folder, then a single file with that name.
 3. A file with the same name but a different size is an `Update`, never `New`.
 4. Only when several same-name files cannot be told apart is the file left unmatched
-   (`New`). The log reports these as `ambiguous`; they are never reported as Removed.
+   (`New`). The log reports these as `ambiguous`; they are never reported as To delete.
 
 The log line `Matched: N at mapped path, N by name in other folders, N ambiguous, N not
 found` after each compare shows how each file was resolved.
@@ -165,31 +145,32 @@ UNC paths entered with forward slashes (`//server/share`) are normalized to
 `\\server\share` for Output, Compare and Checksum paths. Use `--no-match-by-name` on the
 CLI to require the exact mapped layout.
 
-## Files show as Removed
+## Files show as To delete
 
-A `Removed` row is a file that is on disk in the compared folder but that no file on the
-server matched. The logic, in plain words:
+A `To delete` row (Update column; Status `Not on server`) is a file that is on disk in the
+compared folder but that no file on the server matched. The logic, in plain words:
 
 1. Each remote file is first looked up in the same subfolder locally, following the
    site's layout under the compare folder.
 2. If it is not there, the app looks for a file with the same name elsewhere in the
-   compare folder (see the lookup order above). A file found this way is matched and is
-   not reported as removed; the **Local path** column shows where it was found, marked
-   `(matched by name)`.
-3. Sizes decide. A file with the same size is `Current` even if the server date changed.
-   A different size, including a same-name file in the wrong folder, is `Update`. A file
-   with no match is `New`.
-4. Any local file that no remote file matched is `Removed` (on disk, not on the server).
-   Only the folder for the start URL is checked, with the scan's extension filter.
+   scanned folders (see the lookup order above). A file found this way is matched and is
+   not reported; the **Match** column shows where it was found, marked `(matched by name)`.
+3. Sizes decide. A file with the same size is `None` (no change) even if the server date
+   changed. A different size, including a same-name file in the wrong folder, is `Update`.
+   A file with no match is `New`.
+4. Only the local folders of the scanned remote folders are checked. Any local file in them
+   that no remote file matched is `To delete`. A local-only folder (for example `_Extra`), or
+   a local sub-folder with no remote counterpart, is never checked, so its files are not
+   reported. Loading just one remote sub-folder checks only its local folder.
    Sidecars, partial downloads, the cookies file, hidden files and the `_removed` folder
    are never reported.
 
-Nothing is deleted or moved automatically. Keep (hide) is the default action. Move and
-delete ask for confirmation first and log every file. If you see `Removed` rows you did
-not expect, check that the **Compare** folder is the right one, that the listing was
-complete (a partial scan can make files look removed), and that the layout matches the
-site. Turn detection off in **Settings > Advanced** if you only want Current / Update /
-New.
+Nothing is deleted or moved automatically. Select files to delete only highlights the rows.
+Move and delete ask for confirmation first, show the count and a sample of paths, and log
+every file. If you see `To delete` rows you did not expect, check that the **Compare** folder
+is the right one, that the listing was complete (a partial scan can make files look
+removed), and that the layout matches the site. Turn detection off in **Settings > Advanced**
+if you only want None / Update / New.
 
 ## Long paths
 

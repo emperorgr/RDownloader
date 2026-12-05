@@ -156,11 +156,11 @@ class PathMappingTests(unittest.TestCase):
     def test_nested_file(self) -> None:
         url = BASE + "/Disc%202/Game%20(USA).7z"
         self.assertEqual(local_path_for(url, BASE),
-                         Path("Archimedes", "Disc 2", "Game (USA).7z"))
+                         Path("Disc 2", "Game (USA).7z"))
 
     def test_top_level_file(self) -> None:
         self.assertEqual(local_path_for(BASE + "/Game.7z", BASE),
-                         Path("Archimedes", "Game.7z"))
+                         Path("Game.7z"))
 
     def test_display_path_excludes_category_root(self) -> None:
         self.assertEqual(display_path_for(BASE + "/Disc%201/Game.7z", BASE),
@@ -168,7 +168,7 @@ class PathMappingTests(unittest.TestCase):
 
     def test_base_url_without_trailing_slash(self) -> None:
         self.assertEqual(local_path_for(BASE + "/Game.7z", BASE + "/"),
-                         Path("Archimedes", "Game.7z"))
+                         Path("Game.7z"))
 
     def test_single_file_start_maps_to_flat_file(self) -> None:
         url = BASE + "/Game.7z"
@@ -221,8 +221,11 @@ class ExtractListingTests(unittest.TestCase):
             '<span class="file-meta">2026-11-02 1,234,567 bytes</span></div>'
         )
         entries = extract_listing(html, "https://lolroms.com/DATs")
-        self.assertEqual(entries[0].size, int(12.3 * 1024 * 1024))
+        # A rounded listing size is a hint only; the exact size comes from a probe.
+        self.assertIsNone(entries[0].size)
+        self.assertEqual(entries[0].size_hint, round(12.3 * 1024 * 1024))
         self.assertEqual(entries[1].size, 1_234_567)
+        self.assertIsNone(entries[1].size_hint)
 
     def test_parse_listing_date(self) -> None:
         self.assertEqual(parse_listing_date("2026-11-14"), date(2026, 11, 14))
@@ -277,9 +280,9 @@ class H5aiListingTests(unittest.TestCase):
         by_name = {entry.name: entry for entry in entries}
         self.assertEqual(set(by_name), {"mame.dk", "aburner.zip", "clayfgt2.zip"})
         self.assertEqual(by_name["aburner.zip"].kind, "file")
-        self.assertEqual(by_name["aburner.zip"].size, 1024 * 1024)
-        self.assertEqual(by_name["clayfgt2.zip"].size,
-                         int(353.6 * 1024))
+        self.assertIsNone(by_name["aburner.zip"].size)
+        self.assertEqual(by_name["aburner.zip"].size_hint, 1024 * 1024)
+        self.assertEqual(by_name["clayfgt2.zip"].size_hint, int(353.6 * 1024))
         self.assertEqual(by_name["aburner.zip"].date, date(2026, 11, 18))
         self.assertEqual(by_name["aburner.zip"].url,
                          "https://bda.retroroms.info/downloads/FBneo/"
@@ -401,9 +404,9 @@ class CompareDatesTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_version_is_1_2_0(self) -> None:
+    def test_version_is_1_3_0(self) -> None:
         import rdownloader
-        self.assertEqual(rdownloader.__version__, "1.1.0")
+        self.assertEqual(rdownloader.__version__, "1.3.0")
 
 
 class OptionsTests(unittest.TestCase):

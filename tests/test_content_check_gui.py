@@ -245,7 +245,7 @@ class ContentCheckGuiTests(unittest.TestCase):
         self.assertEqual(ArchiveClient.sized, 1)
         self.assertEqual(self.app._file_update[url], CURRENT)
         self.assertEqual(self.app._file_content[url], REPACKED_DETAIL)
-        self.assertEqual(self.app.tree.set(url, "update"), CURRENT_REPACKED_LABEL)
+        self.assertEqual(self.app.tree.set(url, "update"), "None")
         self.assertEqual(self.app._content_checked, {url})
         self.assertNotIn("content_batch", kinds)
         self.assertNotIn("content_progress", kinds)
@@ -271,7 +271,7 @@ class ContentCheckGuiTests(unittest.TestCase):
             self._drain_until_idle()
         self.assertEqual(self.app._file_update[url], CURRENT)
         self.assertEqual(self.app._file_content[url], REPACKED_DETAIL)
-        self.assertEqual(self.app.tree.set(url, "update"), CURRENT_REPACKED_LABEL)
+        self.assertEqual(self.app.tree.set(url, "update"), "None")
         content = list((Path(self.app.cache_dir) / "content").glob("*.json"))
         self.assertEqual(len(content), 1)
 

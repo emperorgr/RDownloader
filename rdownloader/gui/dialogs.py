@@ -114,8 +114,11 @@ class DialogMixin:
         menu.add_command(label="Clear RSS cache", command=self._clear_feed_cache)
         menu.add_command(label="Index local folder now",
                          command=lambda: self.start_local_index())
+        menu.add_command(label="Find nested duplicate folder",
+                         command=self.find_nested_duplicates)
         menu.add_command(label="Export compare report\u2026",
                          command=self._export_compare_report)
+        menu.add_command(label="Reset columns", command=self._reset_columns)
         menu.add_command(label="Reset daily download allowance",
                          command=self._reset_daily_allowance)
         menu.add_command(label="Refresh server allowance",

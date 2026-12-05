@@ -33,9 +33,9 @@ class RetroRomsPathTests(unittest.TestCase):
                          Path("raine", "game.7z"))
         self.assertEqual(display_path_for(FILE_RAINE, DOWNLOADS), "raine/game.7z")
 
-    def test_nested_start_keeps_root_name(self) -> None:
+    def test_nested_start_does_not_recreate_the_base_folder(self) -> None:
         self.assertEqual(local_path_for(FILE_RAINE, RAINE),
-                         Path("raine", "game.7z"))
+                         Path("game.7z"))
         self.assertEqual(display_path_for(FILE_RAINE, RAINE), "game.7z")
 
     def test_lolroms_mapping_is_unchanged(self) -> None:

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 import threading
 import time
@@ -60,6 +62,8 @@ class LocalIndexCacheTests(unittest.TestCase):
         build_name_index(self.root, self.cache)
 
         new_file = self._write("32x/bracers.7z", 30)
+        stamp = time.time() + 30
+        os.utime(self.root / "32x", (stamp, stamp))
         index, stats = build_name_index(self.root, self.cache)
         self.assertGreaterEqual(stats.rescanned, 1)
         self.assertGreaterEqual(stats.reused, 1)
@@ -72,6 +76,8 @@ class LocalIndexCacheTests(unittest.TestCase):
         path = self._write("aburner.7z", 10)
         build_name_index(self.root, self.cache)
         path.unlink()
+        stamp = time.time() + 30
+        os.utime(self.root, (stamp, stamp))
         index, _ = build_name_index(self.root, self.cache)
         self.assertIsNone(index.match("aburner.7z", None))
 
@@ -128,6 +134,118 @@ class LocalIndexCacheTests(unittest.TestCase):
         blocker.write_text("not a folder", encoding="utf-8")
         index, _ = build_name_index(self.root, blocker / "x" / "index.json")
         self.assertIsNotNone(index.match("aburner.7z", 10))
+
+    def _count_scandir(self) -> tuple[dict[str, int], mock._patch]:
+        calls = {"n": 0}
+        real = os.scandir
+
+        def counting(path):  # noqa: ANN001
+            calls["n"] += 1
+            return real(path)
+
+        return calls, mock.patch("rdownloader.local_index.os.scandir",
+                                 side_effect=counting)
+
+    def test_second_load_does_not_list_unchanged_folders(self) -> None:
+        self._write("32x/aburner.7z", 10)
+        self._write("arcade/other.7z", 5)
+        build_name_index(self.root, self.cache)
+        calls, patcher = self._count_scandir()
+        with patcher:
+            index, stats = build_name_index(self.root, self.cache)
+        self.assertEqual(calls["n"], 0)
+        self.assertEqual(stats.rescanned, 0)
+        self.assertEqual(stats.reused, stats.directories)
+        self.assertIsNotNone(index.match("aburner.7z", 10))
+
+    def test_removed_folder_is_dropped_from_the_cache(self) -> None:
+        self._write("keep/a.7z", 3)
+        self._write("gone/b.7z", 4)
+        build_name_index(self.root, self.cache)
+        shutil.rmtree(self.root / "gone")
+        stamp = time.time() + 30
+        os.utime(self.root, (stamp, stamp))
+        index, _ = build_name_index(self.root, self.cache)
+        self.assertIsNone(index.match("b.7z", 4))
+        cached = load_cache(self.cache, self.root)
+        self.assertIsNotNone(cached)
+        assert cached is not None
+        self.assertNotIn("gone", cached)
+        self.assertIn("keep", cached)
+
+    def test_new_file_in_changed_folder_is_added(self) -> None:
+        self._write("32x/aburner.7z", 10)
+        build_name_index(self.root, self.cache)
+        path = self._write("32x/bracers.7z", 30)
+        stamp = time.time() + 30
+        os.utime(self.root / "32x", (stamp, stamp))
+        index, stats = build_name_index(self.root, self.cache)
+        match = index.match("bracers.7z", 30)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.path, path)
+        self.assertGreaterEqual(stats.rescanned, 1)
+
+    def test_small_mtime_drift_still_reuses_the_folder(self) -> None:
+        self._write("32x/aburner.7z", 10)
+        self._write("arcade/other.7z", 5)
+        build_name_index(self.root, self.cache)
+        data = json.loads(self.cache.read_text(encoding="utf-8"))
+        for entry in data["dirs"].values():
+            if entry["mtime"] is not None:
+                entry["mtime"] += 1_500_000  # 1.5 ms: within tolerance
+        self.cache.write_text(json.dumps(data), encoding="utf-8")
+
+        calls, patcher = self._count_scandir()
+        with patcher:
+            _, stats = build_name_index(self.root, self.cache)
+        self.assertEqual(calls["n"], 0)
+        self.assertEqual(stats.rescanned, 0)
+
+    def test_root_comparison_ignores_case(self) -> None:
+        self._write("aburner.7z", 10)
+        build_name_index(self.root, self.cache)
+        data = json.loads(self.cache.read_text(encoding="utf-8"))
+        data["root"] = data["root"].upper()
+        self.cache.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIsNotNone(load_cache(self.cache, self.root))
+        _, stats = build_name_index(self.root, self.cache)
+        self.assertTrue(stats.loaded_from_cache)
+        self.assertEqual(stats.rescanned, 0)
+
+    @unittest.skipUnless(os.name == "nt", "UNC path spelling is Windows-specific")
+    def test_cache_key_normalises_slashes_case_and_trailing_separator(self) -> None:
+        variants = [
+            r"//192.168.1.100/Games/Mame/",
+            r"\\192.168.1.100\Games\Mame",
+            r"\\192.168.1.100\games\MAME\\",
+        ]
+        paths = {index_cache_path(self.cache_root, Path(text)) for text in variants}
+        self.assertEqual(len(paths), 1)
+
+    def test_interrupted_build_resumes_from_checkpoint(self) -> None:
+        for name in ("a", "b", "c", "d"):
+            self._write(f"{name}/one.7z", 1)
+
+        def crash_progress(done: int, total: int, files: int) -> None:
+            if done >= 2:
+                raise RuntimeError("simulated interruption")
+
+        with self.assertRaises(RuntimeError):
+            build_name_index(self.root, self.cache,
+                             progress=crash_progress, checkpoint_seconds=0)
+        cached = load_cache(self.cache, self.root)
+        self.assertIsNotNone(cached)
+        assert cached is not None
+        self.assertGreaterEqual(len(cached), 1)
+
+        calls, patcher = self._count_scandir()
+        with patcher:
+            index, stats = build_name_index(self.root, self.cache)
+        self.assertTrue(stats.loaded_from_cache)
+        self.assertGreaterEqual(stats.reused, 1)
+        self.assertLess(calls["n"], stats.directories)
+        self.assertEqual(len(index.entries()), 4)
 
 
 class _TreeMixin:
@@ -259,6 +377,13 @@ class IndexStatusTextTests(_TreeMixin, unittest.TestCase):
     def test_building_percent(self) -> None:
         self.assertEqual(format_index_status(None, running=True, fraction=0.42),
                          "Index: building 42%\u2026")
+
+    def test_refreshing_keeps_the_cached_summary(self) -> None:
+        now = 1_800_000_000.0
+        summary = IndexSummary(15631, now - 3600)
+        self.assertEqual(
+            format_index_status(summary, running=True, fraction=0.5, now=now),
+            "Index: 15,631 files \u00b7 updated 1 h ago \u00b7 refreshing 50%\u2026")
 
     def test_built_summary_with_age(self) -> None:
         now = 1_800_000_000.0

@@ -19,6 +19,7 @@ from rdownloader.cache import ScanCache
 from rdownloader.removed import REMOVED_FOLDER
 from rdownloader.selection import SelectionStore, selection_key
 from rdownloader.state import STATE_FILE, DoneRegistry, GuiSettings
+from rdownloader.gui.common import TO_DELETE_TEXT
 from rdownloader.util import ListingEntry, REMOVED
 from tests.test_gui_flow import BASE, FakeClient
 
@@ -65,8 +66,8 @@ class RemovedFlowTests(unittest.TestCase):
                               ListingEntry(self.wanted, "bracers.7z", date(2026, 11, 1))]
         FakeClient.sizes = {self.kept: 10, self.wanted: 30}
         FakeClient.batch_calls = []
-        # Mapped local layout for BASE is output/FBNeo/32x/<name>.
-        self.local_dir = self.output / "FBNeo" / "32x"
+        # Mapped local layout for BASE is output/32x/<name>.
+        self.local_dir = self.output / "32x"
         self.local_dir.mkdir(parents=True)
         (self.local_dir / "aburner.7z").write_bytes(b"x" * 10)     # current
         self.orphan = self.local_dir / "orphan.7z"                   # not on server
@@ -106,39 +107,55 @@ class RemovedFlowTests(unittest.TestCase):
         self._compare_all()
         iid = self._removed_iid()
         self.assertTrue(self.app.tree.exists(iid))
-        self.assertEqual(self.app.tree.set(iid, "update"), REMOVED)
+        self.assertEqual(self.app.tree.set(iid, "update"), TO_DELETE_TEXT)
         self.assertEqual(self.app.tree.set(iid, "status"), "Not on server")
         self.assertEqual(self.app.tree.set(iid, "local_size"), "7 B")
-        self.assertEqual(self.app.tree.set(iid, "size"), "7 B")
+        self.assertEqual(self.app.tree.set(iid, "size"), "")  # no remote size
+        self.assertEqual(self.app.tree.set(iid, "local_date"),
+                         date.fromtimestamp(self.orphan.stat().st_mtime).isoformat())
         self.app._set_file_selected(iid, True)
         self.assertNotIn(iid, self.app.selected)
         self.assertNotIn(str(self.orphan), self.app.selected)
         # Folder recursion never offers the removed row either.
         self.assertNotIn(iid, list(self.app._descendant_files("folder:32x")))
 
-    def test_local_only_folder_is_a_removed_folder_row(self) -> None:
-        folder = self.local_dir / "local_only"
-        folder.mkdir()
-        first = folder / "first.7z"
-        second = folder / "second.7z"
-        first.write_bytes(b"1" * 5)
-        second.write_bytes(b"2" * 6)
+    def test_local_only_folders_are_never_listed_or_flagged(self) -> None:
+        # _Extra has no remote counterpart at the compare root; FBNeo/ is a
+        # local-only folder nested inside the scanned 32x folder.
+        extra = self.output / "_Extra"
+        extra.mkdir()
+        (extra / "manual.7z").write_bytes(b"1" * 5)
+        nested = self.local_dir / "FBNeo"
+        nested.mkdir()
+        (nested / "nested.7z").write_bytes(b"2" * 6)
         self._compare_all()
+        self.assertFalse(self.app.tree.exists("folder:_Extra"))
+        self.assertFalse(self.app.tree.exists("folder:32x/FBNeo"))
+        self.assertEqual(set(self.app._removed_files), {self._removed_iid()})
+        self.assertTrue((extra / "manual.7z").exists(), "detection never deletes")
+        self.assertTrue((nested / "nested.7z").exists())
 
-        folder_iid = "folder:32x/local_only"
-        self.assertTrue(self.app.tree.exists(folder_iid))
-        self.assertEqual(self.app.tree.set(folder_iid, "update"), REMOVED)
-        self.assertIn("2 file(s) not on server",
-                      self.app.tree.set(folder_iid, "status"))
-        for path, size in ((first, 5), (second, 6)):
-            iid = "removed:" + str(path)
-            self.assertTrue(self.app.tree.exists(iid))
-            self.assertEqual(self.app.tree.set(iid, "update"), REMOVED)
-            self.assertEqual(self.app.tree.set(iid, "local_size"),
-                             f"{size} B")
-            self.assertTrue(path.exists(), "detection must never delete files")
-        self.assertIn(folder_iid, [self.app.tree.parent("removed:" + str(first)),
-                                   self.app.tree.parent("removed:" + str(second))])
+    def test_folder_menu_reviews_files_to_delete_without_deleting(self) -> None:
+        self._compare_all()
+        menu = self.app._build_tree_menu("folder:32x")
+        labels = [menu.entrycget(index, "label") for index in range(menu.index("end") + 1)
+                  if menu.type(index) == "command"]
+        self.assertIn("Review files to delete in this folder\u2026", labels)
+        self.app._show_removed_list([self._removed_iid()], "Files to delete in this folder")
+        for child in self.tk.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                child.destroy()
+        self.assertTrue(self.orphan.exists())
+        self.assertIn(self._removed_iid(), self.app._removed_files)
+
+    def test_delete_confirmation_shows_counts_and_a_sample(self) -> None:
+        self._compare_all()
+        with mock.patch("tkinter.messagebox.askyesno", return_value=False) as ask:
+            self.app._removed_action("delete", [self._removed_iid()])
+        message = ask.call_args[0][1]
+        self.assertIn("Permanently delete 1 file(s)", message)
+        self.assertIn("32x/orphan.7z", message)
+        self.assertTrue(self.orphan.exists())
 
     def test_sidecar_and_matched_files_are_not_reported(self) -> None:
         self._compare_all()
@@ -162,7 +179,7 @@ class RemovedFlowTests(unittest.TestCase):
         self._compare_all()
         iid = self._removed_iid()
         self.app._removed_action("move", [iid])
-        target = self.output / REMOVED_FOLDER / "FBNeo" / "32x" / "orphan.7z"
+        target = self.output / REMOVED_FOLDER / "32x" / "orphan.7z"
         self.assertTrue(target.exists())
         self.assertFalse(self.orphan.exists())
         self.assertFalse(self.app.tree.exists(iid))
